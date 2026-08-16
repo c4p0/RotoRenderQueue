@@ -1,0 +1,17 @@
+# Copy this file to config.yaml and replace every placeholder with an
+# absolute path valid on the Linux host running the queue.
+directorio_base: "/absolute/path/to/sammie-projects"
+directorio_salida_base: "/absolute/path/to/roto-outputs"
+modelo_matting: "VideoMaMa"
+tipo_salida: "matting-matte"
+formato_salida: "png"
+servidor_samosa:
+  host: "127.0.0.1"
+  puerto: 43831
+  ruta_ejecutable: "/absolute/path/to/Samosa/backend/service.py"
+  ruta_sammie_instalacion: "/absolute/path/to/Sammie-Roto-2"
+tiempo_espera_servidor: 30
+reintentos_trabajo: 3
+tiempo_espera_progreso: 5
+archivo_estado: "estado_cola.json"
+archivo_log: "cola_sammie.log"

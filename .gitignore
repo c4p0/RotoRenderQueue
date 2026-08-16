@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+config.yaml
+estado_cola.json
+cola_sammie.log
