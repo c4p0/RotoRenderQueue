@@ -31,12 +31,10 @@ check_dependencies() {
   "${python_path}" - <<'PY'
 import cv2
 import numpy
-import requests
 import yaml
 
 print(f"opencv={cv2.__version__}")
 print(f"numpy={numpy.__version__}")
-print(f"requests={requests.__version__}")
 print(f"PyYAML={yaml.__version__}")
 print("dependencies: OK")
 PY

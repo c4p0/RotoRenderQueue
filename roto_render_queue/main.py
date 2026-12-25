@@ -1,48 +1,52 @@
 #!/usr/bin/env python3
-"""Cola serial reanudable para el servidor headless de Samosa."""
+"""Cola serial reanudable que recorta videos y proyectos con Sammie-Roto-2, sin interfaz."""
 
 from __future__ import annotations
 
 import argparse
 import errno
 import fcntl
+import fnmatch
 import hashlib
+import html
 import json
 import logging
 import math
 import os
+import queue as queues
 import re
 import shutil
 import signal
-import socket
 import stat
 import subprocess
 import sys
 import threading
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import quote
+
+os.environ.setdefault("OPENCV_IO_ENABLE_OPENEXR", "1")  # OpenCV lo lee al importarse
 
 import cv2
 import numpy as np
-import requests
 import yaml
 
 
-MODELOS_MATTING = {"VideoMaMa", "MatAnyone", "MatAnyone2"}
-TIPO_SALIDA_CONFIG = "matting-matte"
-TIPO_SALIDA_API = "Matting-Matte"
-FORMATO_SALIDA = "png"
-ESTADOS_TERMINALES = {"complete", "failed", "cancelled"}
-CONNECT_TIMEOUT = 3.0
-REQUEST_TIMEOUT = 30.0
-PROJECT_LOAD_TIMEOUT = 1800.0
-CANCEL_TIMEOUT = 15.0
-SHUTDOWN_TIMEOUT = 10.0
+MODELOS_MATTING = {"VideoMaMa", "MatAnyone", "MatAnyone2", "MatAnyone-E"}
+EXTENSIONES_VIDEO = {".mp4", ".m4v", ".mkv", ".mov", ".avi", ".webm"}
+EXTENSION_PROYECTO = ".sammie"
+TIPO_SALIDA = "Matting-Matte"
+SALIDAS = {"juntos": "combined", "separados": "separate", "exr": "exr"}
+MODULO_SAMMIE = "sammie.headless"
+CHECK_TIMEOUT = 60.0
+CANCEL_TIMEOUT = 20.0
 KILL_TIMEOUT = 5.0
-STATE_SCHEMA_VERSION = 2
+STATE_SCHEMA_VERSION = 3
+PREVIEW_DIR_NAME = "vista_previa"
+STAGING_DIR_NAME = ".staging"
 
 
 class QueueError(RuntimeError):
@@ -57,61 +61,63 @@ class InterruptedRun(QueueError):
     """Interrupcion solicitada por el usuario o el sistema."""
 
 
+class ReviewNeeded(QueueError):
+    """La seleccion automatica no esta clara y debe mirarla una persona."""
+
+
 @dataclass(frozen=True)
-class ServerConfig:
-    host: str
-    port: int
-    executable: Path
-    sammie_root: Path
-    python: Path
+class ClipOverride:
+    pattern: str
+    selection: dict[str, object]
+    settings: dict[str, object]
 
 
 @dataclass(frozen=True)
 class QueueConfig:
     base_dir: Path
     output_base: Path
-    matting_model: str
-    output_type: str
-    output_format: str
-    server: ServerConfig
-    server_wait: float
+    sammie_root: Path
+    python: Path
+    selection: dict[str, object]
+    settings: dict[str, object]
+    overrides: tuple[ClipOverride, ...]
+    exclude: tuple[str, ...]
+    outputs: tuple[str, ...]
+    model_override: str | None
     job_retries: int
-    progress_wait: float
+    stall_timeout: float
     state_file: Path
     log_file: Path
 
+
+@dataclass(frozen=True)
+class Project:
+    """Un plano: un video, o un proyecto .sammie."""
+    identifier: str
+    path: Path
+    output_dir: Path
+    selection: dict[str, object] = field(default_factory=dict)
+    settings: dict[str, object] = field(default_factory=dict)
+    outputs: tuple[str, ...] = ("combined",)
+
+    @property
+    def is_project(self) -> bool:
+        return self.path.suffix.lower() == EXTENSION_PROYECTO
+
     def fingerprint(self) -> str:
+        """Huella de todo lo que cambia el resultado, ademas del archivo de entrada."""
         payload = {
-            "directorio_base": str(self.base_dir),
-            "directorio_salida_base": str(self.output_base),
-            "modelo_matting": self.matting_model,
-            "tipo_salida": self.output_type,
-            "formato_salida": self.output_format,
-            "servidor_samosa": {
-                "host": self.server.host,
-                "puerto": self.server.port,
-                "ruta_ejecutable": str(self.server.executable),
-                "ruta_sammie_instalacion": str(self.server.sammie_root),
-                "interprete": str(self.server.python),
-                "sha256_backend": hash_file(self.server.executable),
-            },
-            "tiempo_espera_servidor": self.server_wait,
-            "reintentos_trabajo": self.job_retries,
-            "tiempo_espera_progreso": self.progress_wait,
+            "seleccion": self.selection,
+            "ajustes": self.settings,
+            "tipo_salida": TIPO_SALIDA,
+            "salidas": self.outputs,
         }
         encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
 @dataclass(frozen=True)
-class Project:
-    identifier: str
-    path: Path
-    output_dir: Path
-
-
-@dataclass(frozen=True)
-class PngReport:
+class SequenceReport:
     frame_count: int
     total_bytes: int
     width: int
@@ -124,6 +130,7 @@ class RunSummary:
     completed: int
     skipped: int
     failed: int
+    review: int = 0
 
 
 REPORT_JSON_NAME = "resumen_cola.json"
@@ -158,9 +165,9 @@ def _mapping(value: object, name: str) -> dict[str, object]:
     return value
 
 
-def _require_exact_keys(mapping: dict[str, object], expected: set[str], name: str) -> None:
-    missing = sorted(expected - set(mapping))
-    unknown = sorted(set(mapping) - expected)
+def _check_keys(mapping: dict[str, object], required: set[str], optional: set[str], name: str) -> None:
+    missing = sorted(required - set(mapping))
+    unknown = sorted(set(mapping) - required - optional)
     if missing or unknown:
         parts = []
         if missing:
@@ -218,6 +225,47 @@ def _paths_overlap(left: Path, right: Path) -> bool:
     return left == right or left in right.parents or right in left.parents
 
 
+def _selection(value: object, name: str) -> dict[str, object]:
+    """Traduce una seleccion de la configuracion a la que entiende Sammie."""
+    data = _mapping(value, name)
+    _check_keys(data, set(), {"texto", "objetos", "esperados", "umbral"}, name)
+    result: dict[str, object] = {}
+    if "texto" in data:
+        result["text"] = _string(data, "texto")
+    if "objetos" in data:
+        objects = data["objetos"]
+        if objects in ("todos", "mayor"):
+            result["objects"] = {"todos": "all", "mayor": "largest"}[str(objects)]
+        elif isinstance(objects, int) and not isinstance(objects, bool) and objects >= 1:
+            result["objects"] = objects
+        else:
+            raise ConfigError(f"{name}.objetos debe ser todos, mayor o un numero desde 1")
+    if "esperados" in data:
+        result["expected"] = (
+            None if data["esperados"] is None else _integer(data, "esperados", allow_zero=False)
+        )
+    if "umbral" in data:
+        threshold = _number(data, "umbral", allow_zero=False)
+        if threshold >= 1:
+            raise ConfigError(f"{name}.umbral debe ser menor que 1")
+        result["threshold"] = threshold
+    return result
+
+
+def _text_list(value: object, name: str) -> tuple[str, ...]:
+    if not isinstance(value, list) or not all(isinstance(item, str) and item for item in value):
+        raise ConfigError(f"{name} debe ser una lista de textos")
+    return tuple(value)
+
+
+def _find_python(sammie_root: Path) -> Path:
+    for folder in (".venv", "venv"):
+        python = sammie_root / folder / "bin" / "python"
+        if python.is_file() and os.access(python, os.X_OK):
+            return python
+    raise ConfigError(f"No hay un interprete ejecutable en {sammie_root}/.venv/bin/python")
+
+
 def load_config(config_path: Path, model_override: str | None = None) -> QueueConfig:
     try:
         path = config_path.expanduser().resolve(strict=True)
@@ -229,19 +277,23 @@ def load_config(config_path: Path, model_override: str | None = None) -> QueueCo
     except yaml.YAMLError as exc:
         raise ConfigError(f"YAML invalido en {path}: {exc}") from exc
     data = _mapping(loaded, "configuracion")
-    expected = {
-        "directorio_base", "directorio_salida_base", "modelo_matting",
-        "tipo_salida", "formato_salida", "servidor_samosa",
-        "tiempo_espera_servidor", "reintentos_trabajo",
-        "tiempo_espera_progreso", "archivo_estado", "archivo_log",
-    }
-    _require_exact_keys(data, expected, "configuracion")
-    server_data = _mapping(data["servidor_samosa"], "servidor_samosa")
-    _require_exact_keys(
-        server_data,
-        {"host", "puerto", "ruta_ejecutable", "ruta_sammie_instalacion"},
-        "servidor_samosa",
+    if "servidor_samosa" in data:
+        raise ConfigError(
+            "La configuracion es de la version con Samosa. Ahora la cola usa Sammie directamente: "
+            "parta de config.example.yaml, con ruta_sammie en lugar de servidor_samosa y "
+            "ajustes.matany_model en lugar de modelo_matting"
+        )
+    _check_keys(
+        data,
+        {"directorio_base", "directorio_salida_base", "ruta_sammie", "seleccion", "ajustes"},
+        {"salidas", "excepciones", "excluir", "reintentos_trabajo", "tiempo_sin_progreso",
+         "archivo_estado", "archivo_log"},
+        "configuracion",
     )
+    data = {
+        "salidas": ["juntos"], "excepciones": [], "excluir": [], "reintentos_trabajo": 1, "tiempo_sin_progreso": 1800,
+        "archivo_estado": "estado_cola.json", "archivo_log": "cola_sammie.log", **data,
+    }
 
     base_dir = _absolute_path(data, "directorio_base")
     output_base = _absolute_path(data, "directorio_salida_base")
@@ -250,31 +302,31 @@ def load_config(config_path: Path, model_override: str | None = None) -> QueueCo
     if _paths_overlap(base_dir, output_base):
         raise ConfigError("directorio_base y directorio_salida_base no pueden solaparse")
 
-    model = model_override or _string(data, "modelo_matting")
-    if model not in MODELOS_MATTING:
-        raise ConfigError(f"modelo_matting no admitido: {model}")
-    output_type = _string(data, "tipo_salida")
-    output_format = _string(data, "formato_salida")
-    if output_type != TIPO_SALIDA_CONFIG:
-        raise ConfigError(f"tipo_salida debe ser {TIPO_SALIDA_CONFIG}")
-    if output_format != FORMATO_SALIDA:
-        raise ConfigError(f"formato_salida debe ser {FORMATO_SALIDA}")
+    sammie_root = _absolute_path(data, "ruta_sammie")
+    if not (sammie_root / "sammie" / "headless.py").is_file():
+        raise ConfigError(f"ruta_sammie no contiene un Sammie-Roto-2 con sammie/headless.py: {sammie_root}")
 
-    host = _string(server_data, "host")
-    if host != "127.0.0.1":
-        raise ConfigError("servidor_samosa.host debe ser exactamente 127.0.0.1")
-    port = _integer(server_data, "puerto", allow_zero=False)
-    if port > 65535:
-        raise ConfigError("servidor_samosa.puerto debe estar entre 1 y 65535")
-    executable = _absolute_path(server_data, "ruta_ejecutable")
-    sammie_root = _absolute_path(server_data, "ruta_sammie_instalacion")
-    python = sammie_root / "venv" / "bin" / "python"
-    if not executable.is_file():
-        raise ConfigError(f"ruta_ejecutable no existe: {executable}")
-    if not sammie_root.is_dir():
-        raise ConfigError(f"ruta_sammie_instalacion no existe: {sammie_root}")
-    if not python.is_file() or not os.access(python, os.X_OK):
-        raise ConfigError(f"No existe un interprete ejecutable en {python}")
+    if model_override is not None and model_override not in MODELOS_MATTING:
+        raise ConfigError(f"modelo de matting no admitido: {model_override}")
+    if not isinstance(data["excepciones"], list):
+        raise ConfigError("excepciones debe ser una lista")
+    overrides = []
+    for index, value in enumerate(data["excepciones"], start=1):
+        name = f"excepciones[{index}]"
+        item = _mapping(value, name)
+        _check_keys(item, {"patron"}, {"seleccion", "ajustes"}, name)
+        overrides.append(ClipOverride(
+            _string(item, "patron"),
+            _selection(item.get("seleccion", {}), f"{name}.seleccion"),
+            _mapping(item.get("ajustes", {}), f"{name}.ajustes"),
+        ))
+    selection = _selection(data["seleccion"], "seleccion")
+    if "text" not in selection:
+        raise ConfigError("seleccion.texto es obligatorio")
+
+    outputs = _text_list(data["salidas"], "salidas")
+    if not outputs or set(outputs) - set(SALIDAS):
+        raise ConfigError(f"salidas debe tener una o mas de: {', '.join(SALIDAS)}")
 
     config_dir = path.parent
     state_file = _config_relative_path(data, "archivo_estado", config_dir)
@@ -284,13 +336,16 @@ def load_config(config_path: Path, model_override: str | None = None) -> QueueCo
     return QueueConfig(
         base_dir=base_dir,
         output_base=output_base,
-        matting_model=model,
-        output_type=output_type,
-        output_format=output_format,
-        server=ServerConfig(host, port, executable, sammie_root, python),
-        server_wait=_number(data, "tiempo_espera_servidor", allow_zero=False),
+        sammie_root=sammie_root,
+        python=_find_python(sammie_root),
+        selection=selection,
+        settings=_mapping(data["ajustes"], "ajustes"),
+        overrides=tuple(overrides),
+        exclude=_text_list(data["excluir"], "excluir"),
+        outputs=tuple(output for name, output in SALIDAS.items() if name in outputs),
+        model_override=model_override,
         job_retries=_integer(data, "reintentos_trabajo", allow_zero=True),
-        progress_wait=_number(data, "tiempo_espera_progreso", allow_zero=False),
+        stall_timeout=_number(data, "tiempo_sin_progreso", allow_zero=False),
         state_file=state_file,
         log_file=log_file,
     )
@@ -313,30 +368,68 @@ def configure_logging(path: Path) -> logging.Logger:
     return logger
 
 
+def _clip_options(
+    config: QueueConfig, identifier: str, is_project: bool
+) -> tuple[dict[str, object], dict[str, object]]:
+    """Seleccion y ajustes de un plano. La ultima excepcion que coincide gana."""
+    selection = dict(config.selection)
+    # Un proyecto ya trae los ajustes con los que se preparo
+    settings = {} if is_project else dict(config.settings)
+    for override in config.overrides:
+        if fnmatch.fnmatchcase(identifier, override.pattern):
+            selection.update(override.selection)
+            settings.update(override.settings)
+    if config.model_override is not None:
+        settings["matany_model"] = config.model_override
+    return selection, settings
+
+
 def discover_projects(config: QueueConfig) -> list[Project]:
+    candidates: dict[str, Path] = {}
+    for candidate in config.base_dir.rglob("*"):
+        if candidate.suffix.lower() not in EXTENSIONES_VIDEO | {EXTENSION_PROYECTO}:
+            continue
+        identifier = candidate.relative_to(config.base_dir).as_posix()
+        if candidate.name.startswith(".") or any(
+            fnmatch.fnmatchcase(identifier, pattern) for pattern in config.exclude
+        ):
+            continue
+        if candidate.is_symlink():
+            raise QueueError(f"No se admiten entradas symlink: {candidate}")
+        if candidate.is_file():
+            candidates[identifier] = candidate
+
+    # El proyecto guardado de un video es su seleccion hecha a mano, asi que lo sustituye
+    saved = {Path(name).with_suffix("") for name, path in candidates.items()
+             if path.suffix.lower() == EXTENSION_PROYECTO}
     projects = []
     outputs: dict[Path, str] = {}
-    for candidate in config.base_dir.rglob("*.sammie"):
-        if candidate.is_symlink():
-            raise QueueError(f"No se admiten proyectos symlink: {candidate}")
-        if not candidate.is_file():
+    for identifier, candidate in sorted(candidates.items()):
+        relative_output = Path(identifier).with_suffix("")
+        is_project = candidate.suffix.lower() == EXTENSION_PROYECTO
+        if not is_project and relative_output in saved:
             continue
-        resolved = candidate.resolve(strict=True)
-        try:
-            relative = resolved.relative_to(config.base_dir)
-        except ValueError as exc:
-            raise QueueError(f"Proyecto fuera de directorio_base: {candidate}") from exc
-        relative_output = Path(relative.stem) if relative.parent == Path(".") else relative.parent
-        output_dir = config.output_base / relative_output
-        identifier = relative.as_posix()
-        collision = outputs.get(output_dir)
-        if collision is not None:
+        if relative_output.parts[0] in {PREVIEW_DIR_NAME, STAGING_DIR_NAME}:
+            raise QueueError(f"Nombre reservado para la cola, renombre la entrada: {identifier}")
+        if relative_output in outputs:
             raise QueueError(
-                f"Dos proyectos producirian la misma salida {output_dir}: {collision}, {identifier}"
+                f"Dos entradas producirian la misma salida {config.output_base / relative_output}: "
+                f"{outputs[relative_output]}, {identifier}"
             )
-        outputs[output_dir] = identifier
-        projects.append(Project(identifier, resolved, output_dir))
-    return sorted(projects, key=lambda project: project.identifier)
+        outputs[relative_output] = identifier
+        selection, settings = _clip_options(config, identifier, is_project)
+        projects.append(Project(
+            identifier, candidate.resolve(strict=True), config.output_base / relative_output,
+            selection, settings, config.outputs,
+        ))
+    for relative_output, identifier in outputs.items():
+        for parent in relative_output.parents:
+            if parent in outputs:
+                raise QueueError(
+                    f"La salida de {identifier} quedaria dentro de la de {outputs[parent]}; "
+                    "renombre la carpeta o el video"
+                )
+    return projects
 
 
 def hash_file(path: Path, stop_event: threading.Event | None = None) -> str:
@@ -369,12 +462,10 @@ def _atomic_write(path: Path, content: bytes) -> None:
 
 
 class StateStore:
-    def __init__(self, path: Path, config_hash: str):
+    def __init__(self, path: Path):
         self.path = path
-        self.config_hash = config_hash
         self.data: dict[str, object] = {
             "schema_version": STATE_SCHEMA_VERSION,
-            "config_hash": config_hash,
             "updated_at": _now(),
             "queue": {
                 "run_id": 0,
@@ -394,10 +485,10 @@ class StateStore:
             loaded_map = _mapping(loaded, "archivo_estado")
             loaded_version = loaded_map.get("schema_version")
             if loaded_version != STATE_SCHEMA_VERSION:
-                if loaded_version == 1:
+                if loaded_version in (1, 2):
                     raise QueueError(
-                        f"El estado EXR v1 {path} no es compatible con la cola PNG v2; "
-                        "archive el archivo de estado y vuelva a ejecutar"
+                        f"El estado v{loaded_version} {path} es de la version con Samosa; "
+                        "mueva ese archivo a otro sitio y vuelva a ejecutar"
                     )
                 raise QueueError(
                     f"Version de estado {loaded_version!r} no admitida en {path}; "
@@ -438,7 +529,6 @@ class StateStore:
             queue["terminal_message"] = "Ejecucion anterior interrumpida antes de completar"
             queue["finished_at"] = recovery_time
             changed = True
-        self.data["config_hash"] = config_hash
         if changed:
             self.save()
 
@@ -508,19 +598,22 @@ class StateStore:
             existing = {}
         if (
             existing.get("project_hash") != project_hash
-            or existing.get("config_hash") != self.config_hash
+            or existing.get("config_hash") != project.fingerprint()
         ):
             existing = {
                 "status": "pending",
                 "attempts": 0,
                 "project_path": str(project.path),
                 "project_hash": project_hash,
-                "config_hash": self.config_hash,
+                "config_hash": project.fingerprint(),
                 "output_dir": str(project.output_dir),
                 "expected_frames": None,
                 "expected_width": None,
                 "expected_height": None,
+                "expected_outputs": None,
                 "error": None,
+                "warnings": [],
+                "objects": None,
                 "processing_seconds": 0.0,
                 "frame_count": 0,
                 "total_bytes": 0,
@@ -645,346 +738,241 @@ class ProcessLock:
         self.fd = None
 
 
-class SamosaClient:
-    def __init__(self, config: QueueConfig):
-        self.config = config
-        url_host = f"[{config.server.host}]" if ":" in config.server.host else config.server.host
-        self.base_url = f"http://{url_host}:{config.server.port}"
-        self.session = requests.Session()
-        self.session.trust_env = False
+class SammieRunner:
+    """Ejecuta un trabajo de sammie/headless.py en su propio proceso."""
 
-    def request(
-        self,
-        method: str,
-        endpoint: str,
-        *,
-        payload: dict[str, object] | None = None,
-        params: dict[str, object] | None = None,
-        timeout: float | tuple[float, float] = (CONNECT_TIMEOUT, REQUEST_TIMEOUT),
-    ) -> dict[str, object]:
-        try:
-            response = self.session.request(
-                method,
-                self.base_url + endpoint,
-                json=payload,
-                params=params,
-                timeout=timeout,
-            )
-        except requests.RequestException as exc:
-            raise QueueError(f"Fallo HTTP {method} {endpoint}: {exc}") from exc
-        try:
-            body = response.json()
-        except requests.JSONDecodeError as exc:
-            raise QueueError(
-                f"Respuesta no JSON de {method} {endpoint}: HTTP {response.status_code}"
-            ) from exc
-        if not isinstance(body, dict):
-            raise QueueError(f"Respuesta invalida de {method} {endpoint}")
-        if not response.ok:
-            detail = body.get("error", response.reason)
-            raise QueueError(f"{method} {endpoint} devolvio HTTP {response.status_code}: {detail}")
-        return body
-
-    def start_job(self, endpoint: str, payload: dict[str, object] | None = None) -> str:
-        body = self.request("POST", endpoint, payload=payload or {})
-        job_id = body.get("id")
-        if not isinstance(job_id, str) or not job_id:
-            raise QueueError(f"{endpoint} no devolvio un job id")
-        return job_id
-
-    def wait_job(
-        self,
-        job_id: str,
-        stop_event: threading.Event,
-        logger: logging.Logger,
-    ) -> dict[str, object]:
-        last_progress: tuple[object, object] | None = None
-        while True:
-            if stop_event.is_set():
-                try:
-                    self.request("POST", "/api/job/cancel", payload={"id": job_id})
-                except QueueError as exc:
-                    logger.warning("No se pudo cancelar job=%s: %s", job_id, exc)
-                deadline = time.monotonic() + CANCEL_TIMEOUT
-                while time.monotonic() < deadline:
-                    try:
-                        body = self.request("GET", "/api/job", params={"id": job_id})
-                    except QueueError:
-                        break
-                    if body.get("status") in ESTADOS_TERMINALES:
-                        break
-                    time.sleep(min(self.config.progress_wait, 0.5))
-                raise InterruptedRun(f"Interrumpido durante job={job_id}")
-            body = self.request("GET", "/api/job", params={"id": job_id})
-            status = body.get("status")
-            progress = (body.get("progress"), body.get("message"))
-            if progress != last_progress:
-                logger.info(
-                    "job=%s estado=%s progreso=%s mensaje=%s",
-                    job_id,
-                    status,
-                    progress[0],
-                    progress[1],
-                )
-                last_progress = progress
-            if status == "complete":
-                return body
-            if status in {"failed", "cancelled"}:
-                raise QueueError(f"job={job_id} termino {status}: {body.get('error') or body.get('message')}")
-            if status not in {"queued", "running"}:
-                raise QueueError(f"job={job_id} devolvio estado desconocido: {status}")
-            stop_event.wait(self.config.progress_wait)
-
-
-class SamosaProcess:
     def __init__(self, config: QueueConfig, logger: logging.Logger):
         self.config = config
         self.logger = logger
-        self.client = SamosaClient(config)
-        self.process: subprocess.Popen[bytes] | None = None
-        self.session_root: Path | None = None
-        self.server_log_handle = None
-
-    def _port_open(self) -> bool:
-        try:
-            with socket.create_connection(
-                (self.config.server.host, self.config.server.port), timeout=CONNECT_TIMEOUT
-            ):
-                return True
-        except OSError:
-            return False
-
-    def start(self, stop_event: threading.Event | None = None) -> None:
-        if self.process is not None:
-            raise QueueError("El proceso Samosa ya esta iniciado")
-        if self._port_open():
-            identity = "servicio desconocido"
-            try:
-                health = self.client.request("GET", "/health", timeout=CONNECT_TIMEOUT)
-                identity = f"service={health.get('service')} repo={health.get('repo')}"
-            except QueueError as exc:
-                self.logger.debug("El ocupante del puerto no expone /health: %s", exc)
-            raise QueueError(
-                f"El puerto {self.config.server.host}:{self.config.server.port} ya esta ocupado ({identity}); no se tocara"
-            )
-
-        self.session_root = (
-            self.config.state_file.parent
-            / f".samosa-session-{os.getpid()}-{uuid.uuid4().hex}"
+        self.log_path = config.log_file.with_name(
+            f"{config.log_file.stem}.sammie{config.log_file.suffix or '.log'}"
         )
-        self.session_root.mkdir(parents=True, exist_ok=False)
-        server_log = self.config.log_file.with_name(
-            f"{self.config.log_file.stem}.samosa{self.config.log_file.suffix or '.log'}"
-        )
-        server_log.parent.mkdir(parents=True, exist_ok=True)
-        self.server_log_handle = server_log.open("ab", buffering=0)
-        token = f"batch-{os.getpid()}-{uuid.uuid4().hex}"
-        environment = os.environ.copy()
-        environment["SAMMIE_REPO"] = str(self.config.server.sammie_root)
-        environment["SAMOSA_SESSION_ROOT"] = str(self.session_root)
-        command = [
-            str(self.config.server.python),
-            str(self.config.server.executable),
-            "--repo", str(self.config.server.sammie_root),
-            "--host", self.config.server.host,
-            "--port", str(self.config.server.port),
-            "--parent-pid", str(os.getpid()),
-            "--client-token", token,
-        ]
-        self.logger.info("Iniciando Samosa con repo=%s", self.config.server.sammie_root)
+
+    def _command(self, *options: str) -> list[str]:
+        return [str(self.config.python), "-m", MODULO_SAMMIE, "-", *options]
+
+    def check(self, job: dict[str, object]) -> str | None:
+        """Comprueba un trabajo sin ejecutarlo. Devuelve el motivo si no es valido."""
         try:
-            self.process = subprocess.Popen(
-                command,
-                cwd=self.config.server.executable.parent,
-                env=environment,
-                stdout=self.server_log_handle,
-                stderr=subprocess.STDOUT,
+            done = subprocess.run(
+                self._command("--check"), cwd=self.config.sammie_root, text=True,
+                input=json.dumps(job) + "\n", capture_output=True, timeout=CHECK_TIMEOUT,
                 start_new_session=True,
             )
+            result = json.loads(done.stdout.splitlines()[-1])
+        except (OSError, subprocess.TimeoutExpired, ValueError, IndexError) as exc:
+            raise QueueError(f"Sammie no se puede ejecutar en {self.config.sammie_root}: {exc}") from exc
+        return None if result.get("status") == "complete" else str(result.get("reason"))
+
+    def run(self, job: dict[str, object], stop_event: threading.Event) -> dict[str, object]:
+        """Ejecuta el trabajo y devuelve su resultado, sea cual sea su status."""
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.log_path.open("ab", buffering=0) as log:
+            log.write(f"\n===== {_now()} {job['input']}\n".encode("utf-8"))
+            try:
+                process = subprocess.Popen(
+                    self._command("--cancel-on-eof"), cwd=self.config.sammie_root,
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
+                    start_new_session=True,
+                )
+            except OSError as exc:
+                raise QueueError(f"No se pudo iniciar Sammie: {exc}") from exc
+            try:
+                return self._follow(process, job, stop_event)
+            finally:
+                self._stop(process)
+                for stream in (process.stdin, process.stdout):
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+
+    def _follow(
+        self,
+        process: subprocess.Popen[bytes],
+        job: dict[str, object],
+        stop_event: threading.Event,
+    ) -> dict[str, object]:
+        lines: queues.Queue[bytes | None] = queues.Queue()
+
+        def read() -> None:
+            for line in process.stdout:
+                lines.put(line)
+            lines.put(None)
+
+        threading.Thread(target=read, name="sammie-output", daemon=True).start()
+        try:
+            # La entrada queda abierta: si la cola muere, se cierra y Sammie cancela el trabajo
+            process.stdin.write((json.dumps(job) + "\n").encode("utf-8"))
+            process.stdin.flush()
         except OSError as exc:
-            self.stop()
-            raise QueueError(f"No se pudo iniciar Samosa: {exc}") from exc
-        deadline = time.monotonic() + self.config.server_wait
-        last_error = "sin respuesta"
-        expected_hash = hash_file(self.config.server.executable)
-        while time.monotonic() < deadline:
-            if stop_event is not None and stop_event.is_set():
-                self.stop()
-                raise InterruptedRun("Interrumpido esperando el arranque de Samosa")
-            return_code = self.process.poll()
-            if return_code is not None:
-                self.stop()
-                raise QueueError(f"Samosa termino durante el arranque con codigo {return_code}")
-            try:
-                health = self.client.request("GET", "/health", timeout=CONNECT_TIMEOUT)
-                actual_repo = health.get("repo")
-                if health.get("service") != "samosa-ae":
-                    raise QueueError(f"Identidad de servicio inesperada: {health.get('service')}")
-                if not isinstance(actual_repo, str) or Path(actual_repo).resolve() != self.config.server.sammie_root:
-                    raise QueueError(f"Samosa usa un repo inesperado: {actual_repo}")
-                if health.get("backend_sha256") != expected_hash:
-                    raise QueueError("El hash del backend activo no coincide con ruta_ejecutable")
-                if health.get("mock") is not False:
-                    raise QueueError("El servidor de produccion no puede estar en modo mock")
-                if health.get("cuda") is not True:
-                    raise QueueError("Samosa no detecta CUDA")
-                self.logger.info(
-                    "Samosa listo pid=%s device=%s backend_sha256=%s",
-                    self.process.pid,
-                    health.get("device"),
-                    expected_hash,
-                )
-                return
-            except QueueError as exc:
-                last_error = str(exc)
-                if stop_event is None:
-                    time.sleep(0.2)
-                elif stop_event.wait(0.2):
-                    self.stop()
-                    raise InterruptedRun("Interrumpido esperando el arranque de Samosa")
-        self.stop()
-        raise QueueError(f"Samosa no quedo listo en {self.config.server_wait}s: {last_error}")
+            raise QueueError(f"Sammie termino antes de recibir el trabajo: {exc}") from exc
 
-    def stop(self) -> None:
-        process = self.process
-        if process is not None and process.poll() is None:
+        last_message = time.monotonic()
+        last_logged: tuple[object, int] | None = None
+        while True:
+            if stop_event.is_set():
+                raise InterruptedRun(f"Interrumpido procesando {job['input']}")
             try:
-                self.client.request("POST", "/shutdown", payload={}, timeout=CONNECT_TIMEOUT)
-            except QueueError as exc:
-                self.logger.warning("Apagado HTTP de Samosa fallo: %s", exc)
+                line = lines.get(timeout=0.2)
+            except queues.Empty:
+                if time.monotonic() - last_message > self.config.stall_timeout:
+                    raise QueueError(
+                        f"Sammie lleva {self.config.stall_timeout:g}s sin progreso; se detiene"
+                    )
+                continue
+            if line is None:
+                raise QueueError(
+                    f"Sammie termino sin resultado con codigo {process.wait()}; consulte {self.log_path}"
+                )
+            last_message = time.monotonic()
             try:
-                process.wait(timeout=SHUTDOWN_TIMEOUT)
+                message = json.loads(line)
+            except ValueError as exc:
+                raise QueueError(f"Mensaje de Sammie no valido: {line[:200]!r}") from exc
+            if message.get("event") == "result":
+                return message
+            stage, percent = message.get("stage"), message.get("percent")
+            step = (stage, percent // 10 if isinstance(percent, int) else 0)
+            if step != last_logged:
+                last_logged = step
+                self.logger.info("%s %s%%", stage, percent)
+
+    def _stop(self, process: subprocess.Popen[bytes]) -> None:
+        """Espera a que termine; si no lo hace, cancela y al final mata el grupo."""
+        for wait, name in ((0.5, signal.SIGTERM), (CANCEL_TIMEOUT, signal.SIGKILL)):
+            try:
+                process.wait(timeout=wait)
+                break
             except subprocess.TimeoutExpired:
-                self.logger.warning("Samosa no termino; enviando SIGTERM al grupo pid=%s", process.pid)
+                self.logger.info("Deteniendo Sammie pid=%s con %s", process.pid, name.name)
                 try:
-                    os.killpg(process.pid, signal.SIGTERM)
+                    os.killpg(process.pid, name)
                 except ProcessLookupError:
-                    self.logger.info("Samosa ya habia terminado antes de SIGTERM")
-                try:
-                    process.wait(timeout=KILL_TIMEOUT)
-                except subprocess.TimeoutExpired:
-                    self.logger.error("Samosa no termino; enviando SIGKILL al grupo pid=%s", process.pid)
-                    try:
-                        os.killpg(process.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        self.logger.info("Samosa ya habia terminado antes de SIGKILL")
-                    try:
-                        process.wait(timeout=KILL_TIMEOUT)
-                    except subprocess.TimeoutExpired:
-                        self.logger.critical(
-                            "Samosa sigue vivo despues de SIGKILL pid=%s; se conserva su session root",
-                            process.pid,
-                        )
-        process_alive = process is not None and process.poll() is None
-        self.process = process if process_alive else None
-        if self.server_log_handle is not None:
-            self.server_log_handle.close()
-            self.server_log_handle = None
-        if self.session_root is not None and self.session_root.exists():
-            if process_alive:
-                self.logger.error(
-                    "No se limpia session root mientras Samosa sigue vivo: %s", self.session_root
-                )
-            else:
-                try:
-                    shutil.rmtree(self.session_root)
-                except OSError as exc:
-                    self.logger.warning("No se pudo limpiar session root %s: %s", self.session_root, exc)
-        if not process_alive:
-            self.session_root = None
-
-    def restart(self, stop_event: threading.Event | None = None) -> None:
-        self.logger.info("Reiniciando Samosa para aislar el siguiente intento")
-        self.stop()
-        self.start(stop_event)
+                    break
+        try:
+            process.wait(timeout=KILL_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            self.logger.critical("Sammie sigue vivo despues de SIGKILL pid=%s", process.pid)
 
 
-def validate_png_sequence(
+def validate_sequence(
     folder: Path,
     expected_frames: int,
     expected_width: int,
     expected_height: int,
     stop_event: threading.Event | None = None,
-) -> PngReport:
+    extension: str = "png",
+) -> SequenceReport:
+    """Lee todos los frames de una secuencia y comprueba que este completa y sea un matte."""
+    kind = extension.upper()
+    dtype = {"png": np.uint8, "exr": np.float32}[extension]
     if expected_frames < 1:
         raise QueueError("expected_frames debe ser mayor que cero")
     if expected_width < 1 or expected_height < 1:
         raise QueueError("Las dimensiones esperadas deben ser mayores que cero")
     if folder.is_symlink() or not folder.is_dir():
-        raise QueueError(f"La salida PNG no es un directorio regular: {folder}")
-    pattern = re.compile(r"^.+\.(\d{4,})\.png$", re.IGNORECASE)
+        raise QueueError(f"La salida {kind} no es un directorio regular: {folder}")
+    pattern = re.compile(rf"^.+\.(\d{{4,}})\.{extension}$", re.IGNORECASE)
     numbered: dict[int, Path] = {}
     total_bytes = 0
     dimensions: tuple[int, int] | None = None
-    png_files = []
+    files = []
     for path in sorted(folder.iterdir()):
         if stop_event is not None and stop_event.is_set():
             raise InterruptedRun(f"Interrumpido validando {folder}")
         if path.is_symlink() or not path.is_file():
             raise QueueError(f"Elemento no regular en salida: {path}")
-        if path.name == "reporte.txt":
-            continue
-        if path.suffix.lower() != ".png":
-            raise QueueError(f"Archivo inesperado en salida PNG: {path}")
-        png_files.append(path)
-    for path in png_files:
+        if path.suffix.lower() != f".{extension}":
+            raise QueueError(f"Archivo inesperado en salida {kind}: {path}")
+        files.append(path)
+    for path in files:
         if stop_event is not None and stop_event.is_set():
             raise InterruptedRun(f"Interrumpido validando {folder}")
         match = pattern.match(path.name)
         if match is None:
-            raise QueueError(f"Nombre PNG no secuencial: {path.name}")
+            raise QueueError(f"Nombre {kind} no secuencial: {path.name}")
         frame = int(match.group(1))
         if frame in numbered:
-            raise QueueError(f"Frame PNG duplicado: {frame}")
+            raise QueueError(f"Frame {kind} duplicado: {frame}")
         size = path.stat().st_size
         if size <= 0:
-            raise QueueError(f"PNG vacio: {path}")
+            raise QueueError(f"{kind} vacio: {path}")
         image = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
         if image is None:
-            raise QueueError(f"PNG ilegible: {path}")
-        if image.dtype != np.uint8:
-            raise QueueError(f"PNG debe ser uint8: {path}")
+            raise QueueError(f"{kind} ilegible: {path}")
+        if image.dtype != dtype:
+            raise QueueError(f"{kind} debe ser {np.dtype(dtype)}: {path}")
         if image.ndim != 3 or image.shape[2] != 3:
-            raise QueueError(f"PNG debe contener exactamente tres canales RGB sin alfa: {path}")
+            raise QueueError(f"{kind} debe contener exactamente tres canales RGB sin alfa: {path}")
         height, width = image.shape[:2]
         if width <= 0 or height <= 0:
-            raise QueueError(f"PNG sin imagen util: {path}")
+            raise QueueError(f"{kind} sin imagen util: {path}")
         if not (
             np.array_equal(image[:, :, 0], image[:, :, 1])
             and np.array_equal(image[:, :, 1], image[:, :, 2])
         ):
-            raise QueueError(f"PNG no es un matte RGB en escala de grises: {path}")
+            raise QueueError(f"{kind} no es un matte RGB en escala de grises: {path}")
+        if extension == "exr" and not (image.min() >= 0 and image.max() <= 1):
+            raise QueueError(f"EXR con valores fuera de 0 a 1: {path}")
         if dimensions is None:
             dimensions = (width, height)
         elif dimensions != (width, height):
-            raise QueueError(f"Dimensiones PNG inconsistentes: {path}")
+            raise QueueError(f"Dimensiones {kind} inconsistentes: {path}")
         numbered[frame] = path
         total_bytes += size
     if not numbered or dimensions is None or total_bytes <= 0:
-        raise QueueError("La secuencia PNG no contiene datos")
+        raise QueueError(f"La secuencia {kind} no contiene datos")
     expected_numbers = list(range(expected_frames))
     actual_numbers = sorted(numbered)
     if actual_numbers != expected_numbers:
         raise QueueError(
-            f"Secuencia PNG incompleta: esperados 0..{expected_frames - 1}, encontrados {actual_numbers}"
+            f"Secuencia {kind} incompleta: esperados 0..{expected_frames - 1}, encontrados {actual_numbers}"
         )
     if dimensions != (expected_width, expected_height):
         raise QueueError(
-            f"Dimensiones PNG {dimensions[0]}x{dimensions[1]} distintas de las esperadas "
+            f"Dimensiones {kind} {dimensions[0]}x{dimensions[1]} distintas de las esperadas "
             f"{expected_width}x{expected_height}"
         )
-    return PngReport(expected_frames, total_bytes, dimensions[0], dimensions[1])
+    return SequenceReport(expected_frames, total_bytes, dimensions[0], dimensions[1])
 
 
-def validate_completed_output(
+def validate_outputs(
     folder: Path,
+    outputs: list[str],
     expected_frames: int,
     expected_width: int,
     expected_height: int,
     stop_event: threading.Event | None = None,
-) -> PngReport:
-    report = validate_png_sequence(
-        folder, expected_frames, expected_width, expected_height, stop_event
+) -> SequenceReport:
+    """Valida las carpetas de un plano, una por salida, y que no haya nada mas."""
+    if folder.is_symlink() or not folder.is_dir():
+        raise QueueError(f"La salida no es un directorio regular: {folder}")
+    found = {path.name for path in folder.iterdir()} - {"reporte.txt"}
+    if not outputs or found != set(outputs):
+        raise QueueError(
+            f"Carpetas de salida inesperadas en {folder}: esperadas {sorted(outputs)}, encontradas {sorted(found)}"
+        )
+    total_bytes = sum(
+        validate_sequence(
+            folder / name, expected_frames, expected_width, expected_height, stop_event,
+            "exr" if name == "exr" else "png",
+        ).total_bytes
+        for name in outputs
+    )
+    return SequenceReport(expected_frames, total_bytes, expected_width, expected_height)
+
+
+def validate_completed_output(
+    folder: Path,
+    outputs: list[str],
+    expected_frames: int,
+    expected_width: int,
+    expected_height: int,
+    stop_event: threading.Event | None = None,
+) -> SequenceReport:
+    report = validate_outputs(
+        folder, outputs, expected_frames, expected_width, expected_height, stop_event
     )
     report_path = folder / "reporte.txt"
     if report_path.is_symlink() or not report_path.is_file() or report_path.stat().st_size <= 0:
@@ -992,11 +980,24 @@ def validate_completed_output(
     return report
 
 
+def expected_output_folders(project: Project, objects: object) -> list[str]:
+    """Carpetas que Sammie debe crear para los objetos de un plano."""
+    ids = [item["id"] for item in objects] if isinstance(objects, list) else []
+    folders = []
+    for output in project.outputs:
+        folders += [f"object_{i}" for i in ids] if output == "separate" else [output]
+    return folders
+
+
 def _fsync_tree(root: Path, stop_event: threading.Event | None = None) -> None:
     for path in root.rglob("*"):
         if stop_event is not None and stop_event.is_set():
             raise InterruptedRun(f"Interrumpido sincronizando {root}")
-        if path.is_file() and not path.is_symlink():
+        if path.is_symlink():
+            continue
+        if path.is_dir():
+            _fsync_directory(path)
+        elif path.is_file():
             with path.open("rb") as handle:
                 os.fsync(handle.fileno())
 
@@ -1012,6 +1013,7 @@ def _fsync_directory(path: Path) -> None:
 def promote_output(
     source: Path,
     destination: Path,
+    outputs: list[str],
     expected_frames: int,
     expected_width: int,
     expected_height: int,
@@ -1034,12 +1036,15 @@ def promote_output(
     partial = destination.parent / f".{destination.name}.partial-{uuid.uuid4().hex}"
     try:
         partial.mkdir()
-        for source_file in sorted(source.iterdir()):
+        for source_file in sorted(source.rglob("*")):
             if stop_event is not None and stop_event.is_set():
                 raise InterruptedRun(f"Interrumpido copiando {source}")
+            destination_file = partial / source_file.relative_to(source)
+            if source_file.is_dir() and not source_file.is_symlink():
+                destination_file.mkdir()
+                continue
             if source_file.is_symlink() or not source_file.is_file():
                 raise QueueError(f"Elemento no regular durante promocion: {source_file}")
-            destination_file = partial / source_file.name
             with source_file.open("rb") as input_handle, destination_file.open("xb") as output_handle:
                 while True:
                     if stop_event is not None and stop_event.is_set():
@@ -1052,8 +1057,8 @@ def promote_output(
                 os.fsync(output_handle.fileno())
             shutil.copystat(source_file, destination_file, follow_symlinks=False)
         _fsync_tree(partial, stop_event)
-        validate_png_sequence(
-            partial, expected_frames, expected_width, expected_height, stop_event
+        validate_outputs(
+            partial, outputs, expected_frames, expected_width, expected_height, stop_event
         )
         _fsync_directory(partial)
         os.replace(partial, destination)
@@ -1068,26 +1073,86 @@ def promote_output(
         raise QueueError(f"Fallo la promocion cross-filesystem a {destination}: {exc}") from exc
 
 
+def _objects_text(objects: object) -> str:
+    if not isinstance(objects, list):
+        return "n/a"
+    names = []
+    for item in objects:
+        if "label" in item:
+            names.append(f"{item['label']} ({item['score']:.0%})")
+        else:
+            names.append(f"objeto {item['id']}")
+    return ", ".join(names) or "ninguno"
+
+
 def write_report(
     folder: Path,
     project: Project,
     project_hash: str,
-    config: QueueConfig,
-    report: PngReport,
+    result: dict[str, object],
+    report: SequenceReport,
 ) -> None:
+    source = "puntos guardados" if result.get("source") == "points" else f"texto: {project.selection.get('text')}"
+    settings = result.get("settings")
+    settings_text = ", ".join(f"{key}={value}" for key, value in sorted(settings.items())) if isinstance(settings, dict) else "n/a"
     text = (
         "Reporte de cola Sammie\n"
-        f"Proyecto: {project.path}\n"
-        f"SHA-256 proyecto: {project_hash}\n"
-        f"Modelo matting: {config.matting_model}\n"
-        f"Tipo de salida: {TIPO_SALIDA_API}\n"
-        f"Formato: {config.output_format}\n"
-        f"Frames PNG: {report.frame_count}\n"
+        f"Entrada: {project.path}\n"
+        f"SHA-256 entrada: {project_hash}\n"
+        f"Seleccion por {source}\n"
+        f"Objetos en el frame {result.get('selected_frame', 'n/a')}: {_objects_text(result.get('objects'))}\n"
+        f"Ajustes: {settings_text}\n"
+        f"Avisos: {'; '.join(result.get('warnings') or []) or 'ninguno'}\n"
+        f"Tipo de salida: {TIPO_SALIDA}\n"
+        f"Salidas: {', '.join(result.get('outputs') or [])}\n"
+        f"Frames: {report.frame_count}\n"
         f"Dimensiones: {report.width}x{report.height}\n"
         f"Tamano total bytes: {report.total_bytes}\n"
         f"Finalizado UTC: {_now()}\n"
     )
     _atomic_write(folder / "reporte.txt", text.encode("utf-8"))
+
+
+def write_preview_page(folder: Path, entries: list[dict[str, object]]) -> Path:
+    """Pagina con la seleccion de cada plano; primero los que hay que mirar."""
+    order = {"error": 0, "review": 1, "complete": 2}
+    labels = {"error": "Error", "review": "Revisar", "complete": "Correcto"}
+    cards = []
+    for entry in sorted(entries, key=lambda e: (order[str(e["status"])], not e.get("warnings"), str(e["identifier"]))):
+        status = str(entry["status"])
+        notes = [str(text) for text in [entry.get("reason"), *(entry.get("warnings") or [])] if text]
+        image = entry.get("image")
+        label = "Con avisos" if status == "complete" and entry.get("warnings") else labels[status]
+        source = "Puntos guardados" if entry.get("source") == "points" else f"Texto: {entry.get('text')}"
+        cards.append(
+            f'<article class="{status}">'
+            + (f'<img src="{quote(str(image))}" alt="" loading="lazy">' if image else '<div class="empty">Sin imagen</div>')
+            + f'<h2>{html.escape(str(entry["identifier"]))}</h2>'
+            f'<p><b>{label}</b> · frame {html.escape(str(entry.get("selected_frame", "n/a")))} · '
+            f'{html.escape(source)}</p><p>{html.escape(_objects_text(entry.get("objects")))}</p>'
+            + "".join(f'<p class="note">{html.escape(note)}</p>' for note in notes)
+            + "</article>"
+        )
+    pending = sum(entry["status"] != "complete" for entry in entries)
+    warned = sum(entry["status"] == "complete" and bool(entry.get("warnings")) for entry in entries)
+    page = f"""<!DOCTYPE html>
+<html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Vista previa de la cola</title><style>
+body{{margin:0;padding:24px;background:#16181c;color:#e8e8e8;font:15px/1.45 system-ui,sans-serif}}
+main{{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:18px}}
+article{{background:#22252b;border-radius:8px;overflow:hidden;border-top:4px solid #3fa66b}}
+article.review{{border-color:#e0a030}}article.error{{border-color:#d9534f}}
+img,.empty{{width:100%;aspect-ratio:16/9;object-fit:contain;background:#000;display:block}}
+.empty{{display:grid;place-items:center;color:#999}}
+h1{{font-size:22px;margin:0 0 4px}}h2{{font-size:15px;margin:12px 14px 4px;overflow-wrap:anywhere}}
+article p{{margin:4px 14px}}article p:last-child{{margin-bottom:14px}}.note{{color:#f0c060}}
+</style></head><body><h1>Vista previa de la cola</h1>
+<p>{len(entries)} planos, {pending} por revisar o con error, {warned} con avisos. Generada {html.escape(_now())}.</p>
+<main>{"".join(cards)}</main></body></html>
+"""
+    path = folder / "index.html"
+    _atomic_write(path, page.encode("utf-8"))
+    return path
 
 
 def write_queue_reports(
@@ -1106,6 +1171,7 @@ def write_queue_reports(
     completed = sum(record.get("status") == "completed" for _, record in records)
     failed = sum(record.get("status") == "failed" for _, record in records)
     interrupted = sum(record.get("status") == "interrupted" for _, record in records)
+    review = sum(record.get("status") == "review" for _, record in records)
     skipped = sum(record.get("recovered") is True for _, record in records)
     frames_expected = sum(
         record.get("expected_frames", 0)
@@ -1165,11 +1231,13 @@ def write_queue_reports(
             "bytes": record.get("total_bytes", 0),
             "processing_seconds": record.get("processing_seconds", 0.0),
             "error": record.get("error"),
+            "warnings": record.get("warnings") or [],
+            "objects": record.get("objects"),
         }
         for identifier, record in sorted(records)
     ]
     report: dict[str, object] = {
-        "schema_version": 1,
+        "schema_version": 2,
         "generated_at": _now(),
         "terminal_state": terminal_state,
         "terminal_message": terminal_message,
@@ -1183,6 +1251,7 @@ def write_queue_reports(
         "projects_skipped": skipped,
         "projects_failed": failed,
         "projects_interrupted": interrupted,
+        "projects_review": review,
         "frames_expected": frames_expected,
         "frames_processed_this_run": frames_processed_this_run,
         "frames_reused_this_run": frames_reused_this_run,
@@ -1190,9 +1259,8 @@ def write_queue_reports(
         "frames_processed_historical_total": queue.get("historical_frames_processed", 0),
         "total_bytes": total_bytes,
         "average_fps": fps,
-        "model": config.matting_model,
-        "output_type": TIPO_SALIDA_API,
-        "output_format": config.output_format,
+        "output_type": TIPO_SALIDA,
+        "outputs": config.outputs,
         "projects": projects,
     }
     _atomic_write(
@@ -1207,7 +1275,7 @@ def write_queue_reports(
         f"- Fin UTC: `{report['finished_at']}`",
         f"- Tiempo total de pared: `{_duration_text(report['wall_clock_seconds'])}`",
         f"- Tiempo acumulado de procesamiento: `{_duration_text(processing_seconds)}`",
-        f"- Proyectos: {len(records)} descubiertos, {completed} completados, {skipped} recuperados, {failed} fallidos, {interrupted} interrumpidos",
+        f"- Proyectos: {len(records)} descubiertos, {completed} completados, {skipped} recuperados, {review} por revisar, {failed} fallidos, {interrupted} interrumpidos",
         f"- Frames en esta ejecucion: {frames_processed_this_run} procesados, {frames_reused_this_run} reutilizados",
         f"- Frames disponibles validados actualmente: {frames_available_current} de {frames_expected} esperados",
         f"- Frames procesados historicamente: {report['frames_processed_historical_total']}",
@@ -1216,11 +1284,12 @@ def write_queue_reports(
         "",
         "## Proyectos",
         "",
-        "| Proyecto | Estado | Procesados | Reutilizados | Disponibles | Bytes | Procesamiento | Error |",
+        "| Proyecto | Estado | Procesados | Reutilizados | Disponibles | Bytes | Procesamiento | Avisos |",
         "| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |",
     ]
     for project in projects:
-        error = str(project["error"] or "").replace("|", "\\|").replace("\n", " ")
+        notes = [text for text in [project["error"], *project["warnings"]] if text]
+        error = "; ".join(str(text) for text in notes).replace("|", "\\|").replace("\n", " ")
         lines.append(
             f"| `{project['identifier']}` | `{project['status']}` | {project['frames_processed_this_run']} | {project['frames_reused_this_run']} | {project['frames_available_current']} | {project['bytes']} | {_duration_text(project['processing_seconds'])} | {error} |"
         )
@@ -1243,16 +1312,16 @@ class BatchQueue:
         self.config = config
         self.logger = logger
         self.stop_event = stop_event
-        self.config_hash = config.fingerprint()
         self.process_lock = ProcessLock(config.state_file)
         self.process_lock.acquire()
         try:
-            self.state = StateStore(config.state_file, self.config_hash)
+            self.state = StateStore(config.state_file)
         except Exception:
             self.process_lock.release()
             raise
-        self.server = SamosaProcess(config, logger)
-        self.staging_base = config.output_base / ".staging"
+        self.runner = SammieRunner(config, logger)
+        self.staging_base = config.output_base / STAGING_DIR_NAME
+        self.preview_base = config.output_base / PREVIEW_DIR_NAME
         self.discovered_ids: set[str] = set()
 
     def _check_interrupted(self, activity: str) -> None:
@@ -1274,42 +1343,37 @@ class BatchQueue:
                 terminal_state,
             )
 
-    def _load_project_interruptibly(self, project: Project) -> dict[str, object]:
-        client = SamosaClient(self.config)
-        result: list[dict[str, object]] = []
-        errors: list[Exception] = []
+    def _preview_path(self, project: Project) -> Path:
+        return self.preview_base / f"{project.identifier}.jpg"
 
-        def load() -> None:
-            try:
-                result.append(client.request(
-                    "POST",
-                    "/api/project/load",
-                    payload={"path": str(project.path)},
-                    timeout=(CONNECT_TIMEOUT, PROJECT_LOAD_TIMEOUT),
-                ))
-            except Exception as exc:
-                errors.append(exc)
+    def _job(self, project: Project, session_dir: Path) -> dict[str, object]:
+        return {
+            "input": str(project.path),
+            "session_dir": str(session_dir),
+            "selection": project.selection,
+            "settings": project.settings,
+        }
 
-        thread = threading.Thread(
-            target=load,
-            name="sammie-project-load",
-            daemon=True,
-        )
-        thread.start()
-        while thread.is_alive():
-            if self.stop_event.wait(0.1):
-                client.session.close()
-                raise InterruptedRun(f"Interrumpido cargando {project.identifier}")
-        thread.join()
-        client.session.close()
-        if errors:
-            error = errors[0]
-            if isinstance(error, QueueError):
-                raise error
-            raise QueueError(f"Fallo inesperado cargando {project.identifier}: {error}") from error
-        if len(result) != 1:
-            raise QueueError(f"La carga no devolvio resultado para {project.identifier}")
-        return result[0]
+    def _check_jobs(self, projects: list[Project]) -> None:
+        """Detecta al empezar los errores de configuracion que harian fallar los planos."""
+        checked = set()
+        for project in projects:
+            key = (project.is_project, project.fingerprint())
+            if key in checked:
+                continue
+            checked.add(key)
+            self._check_interrupted("comprobacion de la configuracion")
+            job = self._job(project, self.staging_base / f"check-{uuid.uuid4().hex}")
+            reason = self.runner.check({**job, "detect_only": True})
+            if reason is not None:
+                raise ConfigError(f"Configuracion no valida para {project.identifier}: {reason}")
+
+    def _clean_staging(self) -> None:
+        """El lock garantiza que nadie mas usa esta carpeta."""
+        self.staging_base.mkdir(parents=True, exist_ok=True)
+        for path in self.staging_base.iterdir():
+            self.logger.warning("Limpiando staging interrumpido: %s", path)
+            self._safe_cleanup(path)
 
     def _safe_cleanup(self, path: Path) -> None:
         resolved = path.resolve(strict=False)
@@ -1346,21 +1410,25 @@ class BatchQueue:
         )
         current = (
             record.get("project_hash") == project_hash
-            and record.get("config_hash") == self.config_hash
+            and record.get("config_hash") == project.fingerprint()
         )
         if not project.output_dir.exists():
-            return "process"
+            return "review" if current and record.get("status") == "review" else "process"
         if not current or expected_frames < 1 or expected_width < 1 or expected_height < 1:
             self.state.update(
                 project,
                 status="failed",
-                error=f"Salida existente no reconciliable: {project.output_dir}",
+                error=(
+                    f"Ya hay una salida de otra version o con otros ajustes en {project.output_dir}; "
+                    "muevala o borrela para volver a renderizar"
+                ),
                 finished_at=_now(),
             )
             return "failed"
         try:
             validate_completed_output(
                 project.output_dir,
+                record.get("expected_outputs") or [],
                 expected_frames,
                 expected_width,
                 expected_height,
@@ -1398,11 +1466,6 @@ class BatchQueue:
         )
         return "skipped"
 
-    def _run_job(self, endpoint: str, payload: dict[str, object] | None = None) -> dict[str, object]:
-        job_id = self.server.client.start_job(endpoint, payload)
-        self.logger.info("Iniciado endpoint=%s job=%s", endpoint, job_id)
-        return self.server.client.wait_job(job_id, self.stop_event, self.logger)
-
     def _process_once(self, project: Project, project_hash: str) -> None:
         attempt = self.state.mark_running(project)
         attempt_root = self.staging_base / hashlib.sha256(
@@ -1413,118 +1476,65 @@ class BatchQueue:
         self.logger.info("Proyecto=%s intento=%d", project.identifier, attempt)
         try:
             self._check_interrupted("inicio de proyecto")
-            loaded = self._load_project_interruptibly(project)
-            self._check_interrupted("carga de proyecto")
-            total_frames = loaded.get("total_frames")
-            width = loaded.get("width")
-            height = loaded.get("height")
-            points = loaded.get("points")
-            if (
-                not isinstance(total_frames, int)
-                or isinstance(total_frames, bool)
-                or total_frames < 1
+            export_folder = attempt_root / "output"
+            export_folder.mkdir()
+            preview = self._preview_path(project)
+            preview.parent.mkdir(parents=True, exist_ok=True)
+            result = self.runner.run({
+                **self._job(project, attempt_root / "session"),
+                "output_dir": str(export_folder),
+                "output_name": project.output_dir.name,
+                "outputs": list(project.outputs),
+                "preview_path": str(preview),
+            }, self.stop_event)
+            status = result.get("status")
+            self.state.update(
+                project, warnings=result.get("warnings") or [], objects=result.get("objects")
+            )
+            if status == "review":
+                raise ReviewNeeded(f"{result.get('reason')}. Imagen: {preview}")
+            if status != "complete":
+                raise QueueError(f"Sammie: {result.get('reason') or status}")
+            total_frames, width, height = (
+                result.get(key) for key in ("total_frames", "width", "height")
+            )
+            if not all(
+                isinstance(value, int) and not isinstance(value, bool) and value > 0
+                for value in (total_frames, width, height)
             ):
-                raise QueueError("/api/project/load no devolvio total_frames positivo")
-            if (
-                not isinstance(width, int)
-                or isinstance(width, bool)
-                or width < 1
-                or not isinstance(height, int)
-                or isinstance(height, bool)
-                or height < 1
-            ):
-                raise QueueError("/api/project/load no devolvio dimensiones positivas")
-            if not isinstance(points, list) or not points:
-                raise QueueError("El proyecto no contiene puntos de seleccion")
-            project_settings = loaded.get("settings")
-            if not isinstance(project_settings, dict) or project_settings.get("sam_model") not in {
-                "Base", "Large", "Efficient"
-            }:
-                raise QueueError("El proyecto no contiene un sam_model admitido")
+                raise QueueError("Sammie no devolvio total_frames, width y height positivos")
+            if result.get("frames_written") != total_frames:
+                raise QueueError(
+                    f"Sammie reporto {result.get('frames_written')} frames, se esperaban {total_frames}"
+                )
+            outputs = expected_output_folders(project, result.get("objects"))
             self.state.update(
                 project,
+                expected_outputs=outputs,
                 expected_frames=total_frames,
                 expected_width=width,
                 expected_height=height,
             )
-            settings_state = self.server.client.request(
-                "POST", "/api/settings", payload={"matany_model": self.config.matting_model}
-            )
-            effective_settings = settings_state.get("settings")
-            if (
-                not isinstance(effective_settings, dict)
-                or effective_settings.get("matany_model") != self.config.matting_model
-            ):
-                raise QueueError("Samosa no confirmo el modelo de matting solicitado")
-            self._check_interrupted("configuracion de matting")
-            self._run_job("/api/propagate")
-            self._check_interrupted("tracking")
-            self._run_job("/api/matting")
-            self._check_interrupted("matting")
-            export_job = self._run_job(
-                "/api/export",
-                {
-                    "output_type": TIPO_SALIDA_API,
-                    "format": self.config.output_format,
-                    "object_id": -1,
-                    "output_dir": str(attempt_root),
-                    "name": project.output_dir.name,
-                },
-            )
-            result = export_job.get("result")
-            if not isinstance(result, dict):
-                raise QueueError("El job de exportacion no devolvio result")
-            if result.get("sequence") is not True:
-                raise QueueError("El job de exportacion no confirmo una secuencia")
-            folder_value = result.get("folder")
-            if not isinstance(folder_value, str):
-                raise QueueError("El job de exportacion no devolvio folder")
-            export_folder_raw = Path(folder_value)
-            if not export_folder_raw.is_absolute() or export_folder_raw.is_symlink():
-                raise QueueError(f"Samosa devolvio un folder invalido: {export_folder_raw}")
-            export_folder = export_folder_raw.resolve(strict=True)
-            if attempt_root.resolve() not in export_folder.parents:
-                raise QueueError(f"Samosa devolvio una salida fuera de staging: {export_folder}")
-            path_value = result.get("path")
-            if not isinstance(path_value, str):
-                raise QueueError("El job de exportacion no devolvio path")
-            result_path_raw = Path(path_value)
-            if not result_path_raw.is_absolute() or result_path_raw.is_symlink():
-                raise QueueError(f"Samosa devolvio un path invalido: {result_path_raw}")
-            result_path = result_path_raw.resolve(strict=True)
-            if result_path.parent != export_folder or result_path.suffix.lower() != ".png":
-                raise QueueError(f"Samosa devolvio un path PNG fuera de folder: {result_path}")
-            first_match = re.fullmatch(r"^.+\.(\d{4,})\.png$", result_path.name, re.IGNORECASE)
-            if first_match is None or int(first_match.group(1)) != 0:
-                raise QueueError(f"Samosa no devolvio el primer frame PNG en path: {result_path}")
-            result_count = result.get("frame_count")
-            if (
-                not isinstance(result_count, int)
-                or isinstance(result_count, bool)
-                or result_count != total_frames
-            ):
-                raise QueueError(
-                    f"Samosa reporto {result_count} frames, se esperaban {total_frames}"
-                )
             self._check_interrupted("exportacion")
-            report = validate_png_sequence(
-                export_folder, total_frames, width, height, self.stop_event
+            report = validate_outputs(
+                export_folder, outputs, total_frames, width, height, self.stop_event
             )
             current_hash = hash_file(project.path, self.stop_event)
             if current_hash != project_hash:
-                raise QueueError(f"El proyecto cambio durante el procesamiento: {project.path}")
-            write_report(export_folder, project, project_hash, self.config, report)
+                raise QueueError(f"La entrada cambio durante el procesamiento: {project.path}")
+            write_report(export_folder, project, project_hash, result, report)
             self._check_interrupted("reporte")
             promote_output(
                 export_folder,
                 project.output_dir,
+                outputs,
                 total_frames,
                 width,
                 height,
                 self.stop_event,
             )
             validate_completed_output(
-                project.output_dir, total_frames, width, height, self.stop_event
+                project.output_dir, outputs, total_frames, width, height, self.stop_event
             )
             self._cleanup_attempt(attempt_root)
             self._check_interrupted("confirmacion final")
@@ -1560,14 +1570,17 @@ class BatchQueue:
             self.state.update(project, staging_dir=None)
             raise
         except (OSError, QueueError) as exc:
+            review = isinstance(exc, ReviewNeeded)
             self.state.update(
                 project,
-                status="failed",
+                status="review" if review else "failed",
                 error=str(exc),
                 finished_at=_now(),
             )
             self._cleanup_attempt(attempt_root)
             self.state.update(project, staging_dir=None)
+            if review:
+                raise
             raise QueueError(str(exc)) from exc
         finally:
             if attempt_root.exists():
@@ -1577,13 +1590,14 @@ class BatchQueue:
         self.state.begin_queue()
         try:
             summary = self._run_locked()
-            terminal_state = "failed" if summary.failed else "complete"
+            terminal_state = "failed" if summary.failed else "review" if summary.review else "complete"
+            messages = {"failed": "Uno o mas planos fallaron", "review": "Hay planos por revisar"}
             report = write_queue_reports(
                 self.config,
                 self.state,
                 self.discovered_ids,
                 terminal_state,
-                "Uno o mas proyectos fallaron" if summary.failed else None,
+                messages.get(terminal_state),
             )
             self.logger.info(
                 "Informe agregado estado=%s frames=%d bytes=%d fps=%s tiempo_pared=%.3fs archivo=%s",
@@ -1604,44 +1618,67 @@ class BatchQueue:
         finally:
             self.process_lock.release()
 
+    def preview(self) -> tuple[Path, int]:
+        """Solo selecciona, sin renderizar ni tocar el estado. Devuelve la pagina y los planos por mirar."""
+        try:
+            self._clean_staging()
+            projects = discover_projects(self.config)
+            self._check_jobs(projects)
+            entries = []
+            for index, project in enumerate(projects, start=1):
+                self._check_interrupted("vista previa")
+                self.logger.info("Vista previa %d/%d: %s", index, len(projects), project.identifier)
+                image = self._preview_path(project)
+                image.parent.mkdir(parents=True, exist_ok=True)
+                image.unlink(missing_ok=True)
+                session = self.staging_base / uuid.uuid4().hex
+                try:
+                    result = self.runner.run({
+                        **self._job(project, session), "detect_only": True, "preview_path": str(image),
+                    }, self.stop_event)
+                except InterruptedRun:
+                    raise
+                except QueueError as exc:
+                    result = {"status": "error", "reason": str(exc)}
+                finally:
+                    self._cleanup_attempt(session)
+                if result.get("status") not in ("complete", "review"):
+                    result["status"] = "error"
+                self.logger.info(
+                    "%s: %s %s", project.identifier, result["status"],
+                    "; ".join([
+                        str(result.get("reason") or _objects_text(result.get("objects"))),
+                        *(result.get("warnings") or []),
+                    ]),
+                )
+                entries.append({
+                    **result,
+                    "identifier": project.identifier,
+                    "text": project.selection.get("text"),
+                    "image": image.relative_to(self.preview_base) if image.exists() else None,
+                })
+                # Tras cada plano, para poder mirarla mientras avanza
+                write_preview_page(self.preview_base, entries)
+            page = write_preview_page(self.preview_base, entries)
+            return page, sum(entry["status"] != "complete" for entry in entries)
+        finally:
+            self.process_lock.release()
+
     def _run_locked(self) -> RunSummary:
-        self.config.output_base.mkdir(parents=True, exist_ok=True)
-        self.staging_base.mkdir(parents=True, exist_ok=True)
+        self._clean_staging()
         projects = discover_projects(self.config)
         self.discovered_ids = {project.identifier for project in projects}
-        self.logger.info("Escaneo completado: %d proyectos", len(projects))
+        self.logger.info("Escaneo completado: %d planos", len(projects))
         if not projects:
-            self.logger.warning("No se encontraron proyectos .sammie")
+            self.logger.warning("No se encontraron videos ni proyectos .sammie")
             return RunSummary(0, 0, 0, 0)
+        self._check_jobs(projects)
 
         pending: list[tuple[Project, str]] = []
         skipped = 0
         failed = 0
-        discovered_ids = {project.identifier for project in projects}
-        for identifier, previous in self.state.projects.items():
-            if identifier in discovered_ids or not isinstance(previous, dict):
-                continue
-            stale_staging = previous.get("staging_dir")
-            if isinstance(stale_staging, str) and stale_staging:
-                self.logger.warning(
-                    "Limpiando staging de proyecto ausente=%s ruta=%s", identifier, stale_staging
-                )
-                self._safe_cleanup(Path(stale_staging))
-                previous["staging_dir"] = None
-                self.state.save()
+        review = 0
         for project in projects:
-            previous = self.state.projects.get(project.identifier)
-            if isinstance(previous, dict):
-                stale_staging = previous.get("staging_dir")
-                if isinstance(stale_staging, str) and stale_staging:
-                    self.logger.warning(
-                        "Limpiando staging interrumpido proyecto=%s ruta=%s",
-                        project.identifier,
-                        stale_staging,
-                    )
-                    self._safe_cleanup(Path(stale_staging))
-                    previous["staging_dir"] = None
-                    self.state.save()
             project_hash = hash_file(project.path, self.stop_event)
             record = self.state.prepare(project, project_hash)
             outcome = self._recover_or_skip(project, record, project_hash)
@@ -1650,50 +1687,44 @@ class BatchQueue:
             elif outcome == "skipped":
                 skipped += 1
                 self.logger.info("Omitido proyecto ya validado=%s", project.identifier)
+            elif outcome == "review":
+                review += 1
+                self.logger.warning("Sigue por revisar=%s: %s", project.identifier, record.get("error"))
             else:
                 failed += 1
                 self.logger.error("Salida existente impide procesar=%s", project.identifier)
         if not pending:
-            return RunSummary(len(projects), 0, skipped, failed)
+            return RunSummary(len(projects), 0, skipped, failed, review)
 
         completed = 0
-        self.server.start(self.stop_event)
-        try:
-            for project_index, (project, project_hash) in enumerate(pending):
-                if self.stop_event.is_set():
-                    raise InterruptedRun("Interrupcion solicitada antes del siguiente proyecto")
-                succeeded = False
-                total_attempts = self.config.job_retries + 1
-                for attempt_index in range(total_attempts):
-                    try:
-                        self._process_once(project, project_hash)
-                        completed += 1
-                        succeeded = True
-                        break
-                    except InterruptedRun:
-                        raise
-                    except QueueError as exc:
-                        self.logger.error(
-                            "Fallo proyecto=%s intento=%d/%d: %s",
-                            project.identifier,
-                            attempt_index + 1,
-                            total_attempts,
-                            exc,
-                        )
-                        retry_remains = attempt_index + 1 < total_attempts
-                        another_project_remains = project_index + 1 < len(pending)
-                        if not self.stop_event.is_set() and (retry_remains or another_project_remains):
-                            self.server.restart(self.stop_event)
-                        if retry_remains:
-                            self.stop_event.wait(min(2 ** attempt_index, 30))
-                            if self.stop_event.is_set():
-                                raise InterruptedRun("Interrupcion solicitada durante espera de reintento")
-                if not succeeded:
-                    failed += 1
-        finally:
-            self.server.stop()
+        for project, project_hash in pending:
+            total_attempts = self.config.job_retries + 1
+            for attempt_index in range(total_attempts):
+                self._check_interrupted("cola")
+                try:
+                    self._process_once(project, project_hash)
+                    completed += 1
+                    break
+                except InterruptedRun:
+                    raise
+                except ReviewNeeded as exc:
+                    self.logger.warning("Por revisar=%s: %s", project.identifier, exc)
+                    review += 1
+                    break
+                except QueueError as exc:
+                    self.logger.error(
+                        "Fallo proyecto=%s intento=%d/%d: %s",
+                        project.identifier,
+                        attempt_index + 1,
+                        total_attempts,
+                        exc,
+                    )
+                    if attempt_index + 1 < total_attempts:
+                        self.stop_event.wait(min(2 ** attempt_index, 30))
+            else:
+                failed += 1
         self._check_interrupted("cierre de cola")
-        return RunSummary(len(projects), completed, skipped, failed)
+        return RunSummary(len(projects), completed, skipped, failed, review)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -1704,7 +1735,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=Path(__file__).with_name("config.yaml"),
         help="Ruta al YAML de configuracion",
     )
-    parser.add_argument("--modelo", choices=sorted(MODELOS_MATTING), help="Sobrescribe modelo_matting")
+    parser.add_argument(
+        "--modelo", choices=sorted(MODELOS_MATTING),
+        help="Usa este modelo de matting en todos los planos, tambien en los .sammie",
+    )
+    parser.add_argument(
+        "--preview", action="store_true",
+        help="Solo hace la seleccion de cada plano y crea una pagina para revisarla, sin renderizar",
+    )
     return parser.parse_args(argv)
 
 
@@ -1726,18 +1764,27 @@ def main(argv: list[str] | None = None) -> int:
     previous_sigint = signal.signal(signal.SIGINT, request_stop)
     previous_sigterm = signal.signal(signal.SIGTERM, request_stop)
     try:
-        summary = BatchQueue(config, logger, stop_event).run()
+        batch = BatchQueue(config, logger, stop_event)
+        if args.preview:
+            page, pending = batch.preview()
+            logger.info("Vista previa lista, %d planos por mirar: %s", pending, page)
+            return 3 if pending else 0
+        summary = batch.run()
         logger.info(
-            "Resumen descubiertos=%d completados=%d omitidos=%d fallidos=%d",
+            "Resumen descubiertos=%d completados=%d omitidos=%d por_revisar=%d fallidos=%d",
             summary.discovered,
             summary.completed,
             summary.skipped,
+            summary.review,
             summary.failed,
         )
-        return 1 if summary.failed else 0
+        return 1 if summary.failed else 3 if summary.review else 0
     except InterruptedRun as exc:
         logger.warning("Cola interrumpida: %s", exc)
         return 130
+    except ConfigError as exc:
+        logger.error("%s", exc)
+        return 2
     except QueueError as exc:
         logger.error("Cola abortada: %s", exc)
         return 1
