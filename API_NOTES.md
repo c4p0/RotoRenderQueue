@@ -1,18 +1,19 @@
-# Contrato con Sammie / Contract with Sammie
+# Contract with Sammie
 
-La cola ejecuta un proceso por plano, en la carpeta de Sammie y con su Python:
+**English** | [Español](API_NOTES.es.md)
+
+The queue runs one process per clip, in Sammie's folder and with its Python:
 
 ```text
 .venv/bin/python -m sammie.headless - --cancel-on-eof
 ```
 
-The queue runs one process per clip. The full description of the job is at the start of
-`sammie/headless.py` in Sammie-Roto-2.
+The full description of the job is at the start of `sammie/headless.py` in Sammie-Roto-2.
 
-## Trabajo / Job
+## Job
 
-Una línea JSON por la entrada estándar, que queda abierta. Si la cola muere, la entrada se
-cierra y Sammie cancela el trabajo.
+One JSON line on standard input, which stays open. If the queue dies, the input closes
+and Sammie cancels the job.
 
 ```json
 {
@@ -27,27 +28,30 @@ cierra y Sammie cancela el trabajo.
 }
 ```
 
-`--preview` añade `"detect_only": true` y no envía las claves de salida. Antes de empezar,
-la cola valida cada combinación de ajustes con `--check`, que no carga modelos.
+`<staging>` is the queue's temporary folder for the clip, and `<salidas>` the output
+folder.
 
-## Mensajes / Messages
+`--preview` adds `"detect_only": true` and leaves out the output keys. Before starting,
+the queue validates each combination of settings with `--check`, which loads no models.
 
-Una línea JSON por mensaje en la salida estándar: `{"event": "progress", "stage", "percent"}`
-y, al final, uno `{"event": "result", "status": ...}`:
+## Messages
 
-- `complete` (código 0): `total_frames`, `width`, `height`, `frames_written`, `outputs`, `objects`,
+One JSON line per message on standard output: `{"event": "progress", "stage", "percent"}`
+and, at the end, one `{"event": "result", "status": ...}`:
+
+- `complete` (code 0): `total_frames`, `width`, `height`, `frames_written`, `outputs`, `objects`,
   `selected_frame`, `source`, `settings`, `warnings`.
-- `review` (3): la selección no está clara; `reason` explica por qué. No se reintenta.
-- `error` (1): `reason`. Se reintenta `reintentos_trabajo` veces.
+- `review` (3): the selection is unclear; `reason` says why. It is not retried.
+- `error` (1): `reason`. It is retried `reintentos_trabajo` times.
 - `cancelled` (130).
 
-La salida de error de Sammie va a `cola_sammie.sammie.log`, junto a `archivo_log`.
+Sammie's standard error goes to `cola_sammie.sammie.log`, next to `archivo_log`.
 
-## Lo que la cola comprueba / What the queue verifies
+## What the queue verifies
 
-- Que estén las carpetas de las salidas pedidas y ninguna más.
-- Frames, dimensiones y nombres contra el resultado, y que sean mattes con `R=G=B`: PNG
-  `uint8`, o EXR con valores de 0 a 1. De los EXR solo se leen los canales RGB.
-- Que la entrada no haya cambiado durante el render (SHA-256).
-- Que Sammie no pase más de `tiempo_sin_progreso` segundos en silencio. Al cancelar envía
-  SIGTERM, espera 20 segundos y termina con SIGKILL a todo el grupo de procesos.
+- That the folders of the requested outputs are there, and no others.
+- Frames, dimensions and names against the result, and that they are mattes with `R=G=B`:
+  `uint8` PNG, or EXR with values from 0 to 1. Only the RGB channels of the EXR are read.
+- That the input has not changed during the render (SHA-256).
+- That Sammie is not silent for more than `tiempo_sin_progreso` seconds. To cancel, it
+  sends SIGTERM, waits 20 seconds and ends the whole process group with SIGKILL.

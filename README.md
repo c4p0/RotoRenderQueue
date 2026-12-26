@@ -1,94 +1,108 @@
 # RotoRenderQueue
 
-**Español** | [English](README.en.md)
+**English** | [Español](README.es.md)
 
-Cola para Linux que recorta una carpeta entera de vídeos con
-[Sammie-Roto-2](https://github.com/Zarxrax/Sammie-Roto-2), sin abrir su interfaz. Se
-indica qué recortar con un texto, como `person`, y la cola busca, sigue y extrae el
-matte de cada plano. No hace falta marcar puntos antes.
+A Linux queue that mattes a whole folder of videos with
+[Sammie-Roto-2](https://github.com/Zarxrax/Sammie-Roto-2), without opening its interface.
+Say what to select with a text, such as `person`, and the queue finds it, tracks it and
+extracts the matte of every clip. No points have to be added first.
 
-Requisitos:
+Requirements:
 
-- Linux con Python 3.10+.
-- Un Sammie-Roto-2 con `sammie/headless.py` y la búsqueda por texto instalada (el
-  instalador pregunta por ella). Los modelos que falten se descargan la primera vez.
-- Las dependencias de este paquete.
+- Linux with Python 3.10+.
+- A Sammie-Roto-2 that has `sammie/headless.py`, with text search installed (the
+  installer asks about it). Missing models are downloaded the first time.
+- This package's dependencies.
 
 ```bash
 ./scripts/dependencies.sh --install
-cp config.example.yaml config.yaml   # y cambiar las rutas
+cp config.example.yaml config.yaml   # then change the paths
 ```
 
-## Uso
+The configuration keys, the console messages and the reports are in Spanish. These are
+the main keys:
+
+| Key | Meaning |
+| --- | --- |
+| `directorio_base` | Folder with the videos and projects |
+| `directorio_salida_base` | Output folder |
+| `ruta_sammie` | Sammie-Roto-2 folder |
+| `salidas` | Outputs: `juntos` (together), `separados` (separate), `exr` |
+| `seleccion` | What to select: `texto` (text), `objetos` (objects), `esperados` (expected number), `umbral` (threshold) |
+| `ajustes` | Sammie settings |
+| `excepciones` | A different selection or settings for some clips |
+| `excluir` | Files to leave out |
+
+## Usage
 
 ```bash
-# 1. Ver qué se va a recortar, a unos segundos por plano
+# 1. See what will be selected, in a few seconds per clip
 ./.venv/bin/python roto_render_queue/main.py --config config.yaml --preview
 
-# 2. Renderizar
+# 2. Render
 ./.venv/bin/python roto_render_queue/main.py --config config.yaml
 ```
 
-El primer paso crea `vista_previa/index.html` en la carpeta de salidas, con una imagen
-de la selección de cada plano y los dudosos al principio.
+The first step creates `vista_previa/index.html` in the output folder, with an image of
+the selection of every clip and the unclear ones first.
 
-## Qué entra
+## Input
 
-- Vídeos `.mov .mp4 .m4v .mkv .avi .webm`: selección por texto con `seleccion` y
-  `ajustes`, que `excepciones` puede cambiar para algunos planos.
-- Proyectos `.sammie`: usan sus puntos y sus ajustes guardados. Si no tienen puntos, se
-  busca el texto. Solo cambian sus ajustes una excepción o `--modelo`.
-- Si un vídeo tiene al lado un `.sammie` con el mismo nombre, manda el proyecto.
+- `.mov .mp4 .m4v .mkv .avi .webm` videos: selected by text with `seleccion` and
+  `ajustes`, which `excepciones` can change for some clips.
+- `.sammie` projects: they use their saved points and settings. If they have no points,
+  the text is searched for. Only an exception or `--modelo` changes their settings.
+- If a video has a `.sammie` with the same name next to it, the project is used.
 
-## Planos por revisar
+## Clips to review
 
-Si no aparece nada, o hay un número de objetos distinto de `esperados`, el plano queda
-como `review`: no se renderiza y la cola sigue. Para resolverlo, añada una excepción, o
-abra el vídeo en Sammie, marque los puntos y guarde el proyecto junto al vídeo con el
-mismo nombre. Después vuelva a lanzar la cola.
+If nothing is found, or the number of objects is not the one in `esperados`, the clip is
+marked `review`: it is not rendered and the queue goes on. To solve it, add an exception,
+or open the video in Sammie, add the points and save the project next to the video with
+the same name. Then run the queue again.
 
-Límites de la selección por texto:
+Limits of selecting by text:
 
-- Se busca en cinco frames repartidos por el plano, pero se selecciona en uno solo: el
-  primero, salvo que en otro la detección sea bastante más segura. Si alguien entra
-  después, la vista previa y el informe avisan de que cambia el número de objetos.
-- Cada vídeo debe ser un solo plano. Si tiene cortes, el matte falla alrededor de ellos.
-- Encuentra personas y cosas enteras. Con una prenda (`red shirt`) recorta a la persona.
+- Five frames spread over the clip are searched, but the selection is made on only one:
+  the first, unless the detection is quite a bit more certain on another. If someone
+  enters later, the preview and the report warn that the number of objects changes.
+- Each video must be a single shot. If it has cuts, the matte fails around them.
+- It finds people and whole things. With a garment (`red shirt`) it selects the person.
 
-## Qué sale
+## Output
 
-Cada plano tiene su carpeta, `<salidas>/<ruta del plano sin extensión>/`, con un
-`reporte.txt` y una subcarpeta por cada opción de `salidas`:
+Each clip has its own folder, `<output folder>/<clip path without extension>/`, with a
+`reporte.txt` and a subfolder for each option in `salidas`:
 
-- `juntos`: `combined/`, PNG RGB `uint8` sin alfa con todos los objetos.
-- `separados`: `object_0/`, `object_1/`…, lo mismo para cada objeto.
-- `exr`: `exr/`, EXR de 16 bits con todos los objetos en RGB y una capa por objeto
-  (`Object_0.Y`…). El matte de Sammie es de 8 bits, así que no tiene más precisión que el
-  PNG: la ventaja es tener todo en un archivo por frame.
+- `juntos`: `combined/`, RGB `uint8` PNG without alpha, with all the objects.
+- `separados`: `object_0/`, `object_1/`…, the same for each object.
+- `exr`: `exr/`, 16-bit EXR with all the objects in RGB and a layer for each object
+  (`Object_0.Y`…). Sammie's matte is 8-bit, so this is no more precise than the PNG: the
+  advantage is having everything in one file per frame.
 
-Los frames van de `0000` en adelante. En la carpeta de salidas quedan también
-`resumen_cola.md` y `resumen_cola.json`.
+Frames are numbered from `0000`. The output folder also gets `resumen_cola.md` and
+`resumen_cola.json`.
 
-La cola nunca sobrescribe una salida. Un plano terminado se omite tras validar otra vez
-sus archivos. Si cambian su entrada, su selección o sus ajustes, hay que mover o borrar
-su carpeta para renderizarlo de nuevo. Ctrl+C detiene la cola de forma ordenada, y al
-relanzarla continúa por donde iba.
+The queue never overwrites an output. A finished clip is skipped after its files are
+validated again. If its input, selection or settings change, move or delete its folder to
+render it again. Ctrl+C stops the queue cleanly, and running it again continues where it
+left off.
 
-Códigos de salida: `0` todo bien, `1` algún fallo, `2` configuración no válida, `3` hay
-planos por revisar, `130` interrumpida.
+Exit codes: `0` all good, `1` some failure, `2` invalid configuration, `3` there are
+clips to review, `130` interrupted.
 
-## Desde la versión con Samosa
+## Coming from the Samosa version
 
-Samosa ya no se usa. Parta de `config.example.yaml`: `ruta_sammie` sustituye a
-`servidor_samosa`, y `ajustes.matany_model` a `modelo_matting`. Mueva a otro sitio el
-`estado_cola.json` anterior. Cada plano tiene ahora su propia carpeta de salida: antes,
-`toma/plano.sammie` salía en `toma/`, y ahora sale en `toma/plano/`.
+Samosa is no longer used. Start from `config.example.yaml`: `ruta_sammie` replaces
+`servidor_samosa`, and `ajustes.matany_model` replaces `modelo_matting`. Move the old
+`estado_cola.json` somewhere else. Each clip now has its own output folder: before,
+`toma/plano.sammie` was written to `toma/`, and now it goes to `toma/plano/`.
 
-## Tests sin GPU
+## Tests without a GPU
 
 ```bash
 ./.venv/bin/python -m unittest -v
 ```
 
-Usan un Sammie simulado. El contrato entre los dos programas está en
+They use a simulated Sammie. The contract between the two programs is in
 [API_NOTES.md](API_NOTES.md).
