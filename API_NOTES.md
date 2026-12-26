@@ -17,18 +17,18 @@ and Sammie cancels the job.
 
 ```json
 {
-  "input": "/videos/plano.mov",
+  "input": "/videos/shot.mov",
   "session_dir": "<staging>/session",
   "output_dir": "<staging>/output",
-  "output_name": "plano",
+  "output_name": "shot",
   "outputs": ["combined", "separate", "exr"],
-  "preview_path": "<salidas>/vista_previa/plano.mov.jpg",
+  "preview_path": "<output_dir>/preview/shot.mov.jpg",
   "selection": {"text": "person", "objects": "all", "expected": 1, "threshold": 0.35},
   "settings": {"sam_model": "Large", "grow": 18, "matany_model": "VideoMaMa"}
 }
 ```
 
-`<staging>` is the queue's temporary folder for the clip, and `<salidas>` the output
+`<staging>` is the queue's temporary folder for the clip, and `<output_dir>` the output
 folder.
 
 `--preview` adds `"detect_only": true` and leaves out the output keys. Before starting,
@@ -42,10 +42,10 @@ and, at the end, one `{"event": "result", "status": ...}`:
 - `complete` (code 0): `total_frames`, `width`, `height`, `frames_written`, `outputs`, `objects`,
   `selected_frame`, `source`, `settings`, `warnings`.
 - `review` (3): the selection is unclear; `reason` says why. It is not retried.
-- `error` (1): `reason`. It is retried `reintentos_trabajo` times.
+- `error` (1): `reason`. It is retried `job_retries` times.
 - `cancelled` (130).
 
-Sammie's standard error goes to `cola_sammie.sammie.log`, next to `archivo_log`.
+Sammie's standard error goes to `sammie_queue.sammie.log`, next to `log_file`.
 
 ## What the queue verifies
 
@@ -53,5 +53,5 @@ Sammie's standard error goes to `cola_sammie.sammie.log`, next to `archivo_log`.
 - Frames, dimensions and names against the result, and that they are mattes with `R=G=B`:
   `uint8` PNG, or EXR with values from 0 to 1. Only the RGB channels of the EXR are read.
 - That the input has not changed during the render (SHA-256).
-- That Sammie is not silent for more than `tiempo_sin_progreso` seconds. To cancel, it
+- That Sammie is not silent for more than `stall_timeout` seconds. To cancel, it
   sends SIGTERM, waits 20 seconds and ends the whole process group with SIGKILL.

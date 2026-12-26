@@ -19,19 +19,21 @@ Requirements:
 cp config.example.yaml config.yaml   # then change the paths
 ```
 
-The configuration keys, the console messages and the reports are in Spanish. These are
-the main keys:
+The main keys of `config.yaml` (`config.example.yaml` explains all of them):
 
 | Key | Meaning |
 | --- | --- |
-| `directorio_base` | Folder with the videos and projects |
-| `directorio_salida_base` | Output folder |
-| `ruta_sammie` | Sammie-Roto-2 folder |
-| `salidas` | Outputs: `juntos` (together), `separados` (separate), `exr` |
-| `seleccion` | What to select: `texto` (text), `objetos` (objects), `esperados` (expected number), `umbral` (threshold) |
-| `ajustes` | Sammie settings |
-| `excepciones` | A different selection or settings for some clips |
-| `excluir` | Files to leave out |
+| `language` | Language of the messages, reports and preview: `en` or `es` |
+| `input_dir` | Folder with the videos and projects |
+| `output_dir` | Output folder |
+| `sammie_path` | Sammie-Roto-2 folder |
+| `outputs` | `combined`, `separate`, `exr`: one or more |
+| `selection` | What to select: `text`, `objects`, `expected` number and `threshold` |
+| `settings` | Sammie settings |
+| `exceptions` | A different selection or settings for some clips |
+| `exclude` | Files to leave out |
+
+The reasons and warnings that come from Sammie are always in English.
 
 ## Usage
 
@@ -43,20 +45,20 @@ the main keys:
 ./.venv/bin/python roto_render_queue/main.py --config config.yaml
 ```
 
-The first step creates `vista_previa/index.html` in the output folder, with an image of
+The first step creates `preview/index.html` in the output folder, with an image of
 the selection of every clip and the unclear ones first.
 
 ## Input
 
-- `.mov .mp4 .m4v .mkv .avi .webm` videos: selected by text with `seleccion` and
-  `ajustes`, which `excepciones` can change for some clips.
+- `.mov .mp4 .m4v .mkv .avi .webm` videos: selected by text with `selection` and
+  `settings`, which `exceptions` can change for some clips.
 - `.sammie` projects: they use their saved points and settings. If they have no points,
-  the text is searched for. Only an exception or `--modelo` changes their settings.
+  the text is searched for. Only an exception or `--model` changes their settings.
 - If a video has a `.sammie` with the same name next to it, the project is used.
 
 ## Clips to review
 
-If nothing is found, or the number of objects is not the one in `esperados`, the clip is
+If nothing is found, or the number of objects is not the one in `expected`, the clip is
 marked `review`: it is not rendered and the queue goes on. To solve it, add an exception,
 or open the video in Sammie, add the points and save the project next to the video with
 the same name. Then run the queue again.
@@ -72,16 +74,16 @@ Limits of selecting by text:
 ## Output
 
 Each clip has its own folder, `<output folder>/<clip path without extension>/`, with a
-`reporte.txt` and a subfolder for each option in `salidas`:
+`report.txt` and a subfolder for each option in `outputs`:
 
-- `juntos`: `combined/`, RGB `uint8` PNG without alpha, with all the objects.
-- `separados`: `object_0/`, `object_1/`…, the same for each object.
+- `combined`: `combined/`, RGB `uint8` PNG without alpha, with all the objects.
+- `separate`: `object_0/`, `object_1/`…, the same for each object.
 - `exr`: `exr/`, 16-bit EXR with all the objects in RGB and a layer for each object
   (`Object_0.Y`…). Sammie's matte is 8-bit, so this is no more precise than the PNG: the
   advantage is having everything in one file per frame.
 
-Frames are numbered from `0000`. The output folder also gets `resumen_cola.md` and
-`resumen_cola.json`.
+Frames are numbered from `0000`. The output folder also gets `queue_summary.md` and
+`queue_summary.json`.
 
 The queue never overwrites an output. A finished clip is skipped after its files are
 validated again. If its input, selection or settings change, move or delete its folder to
@@ -91,12 +93,20 @@ left off.
 Exit codes: `0` all good, `1` some failure, `2` invalid configuration, `3` there are
 clips to review, `130` interrupted.
 
-## Coming from the Samosa version
+## Coming from an earlier version
 
-Samosa is no longer used. Start from `config.example.yaml`: `ruta_sammie` replaces
-`servidor_samosa`, and `ajustes.matany_model` replaces `modelo_matting`. Move the old
-`estado_cola.json` somewhere else. Each clip now has its own output folder: before,
-`toma/plano.sammie` was written to `toma/`, and now it goes to `toma/plano/`.
+Configurations with the first key names, in Spanish (`directorio_base`, `seleccion`…), still
+work, and show the messages in Spanish unless `language` says otherwise. Finished clips stay
+valid. Some files have a new name: `report.txt`, `queue_summary.*` and `preview/` were
+`reporte.txt`, `resumen_cola.*` and `vista_previa/`.
+
+To change a configuration to the new names, keep the same state file: for example,
+`state_file: "estado_cola.json"`.
+
+From the Samosa version, which is no longer used, start from `config.example.yaml`:
+`sammie_path` replaces `servidor_samosa`, and `settings.matany_model` replaces
+`modelo_matting`. Move the old `estado_cola.json` somewhere else. Each clip now has its own output folder: before,
+`scene/shot.sammie` was written to `scene/`, and now it goes to `scene/shot/`.
 
 ## Tests without a GPU
 

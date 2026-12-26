@@ -3,5 +3,7 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 config.yaml
+queue_state.json
+sammie_queue*.log
 estado_cola.json
 cola_sammie.log

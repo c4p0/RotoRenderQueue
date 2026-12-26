@@ -1,0 +1,51 @@
+# Copie este archivo a config.yaml y cambie las rutas por rutas absolutas de su equipo.
+# In English: config.example.yaml
+
+language: es  # Idioma de los mensajes, informes y vista previa: en, es
+
+# Carpeta con los vídeos y proyectos .sammie. Se recorre con sus subcarpetas y nunca se modifica.
+input_dir: "/ruta/absoluta/a/los-videos"
+# Mattes, informes y vista previa. No puede estar dentro de la anterior.
+output_dir: "/ruta/absoluta/a/las-salidas"
+# Sammie-Roto-2 con sammie/headless.py y la búsqueda por texto instalada.
+sammie_path: "/ruta/absoluta/a/Sammie-Roto-2"
+
+# Una o varias, cada una en su carpeta dentro de la del plano:
+#   combined    PNG RGB de 8 bits con todos los objetos, en combined/
+#   separate    Lo mismo para cada objeto, en object_0/, object_1/...
+#   exr         EXR de 16 bits en exr/: RGB con todos los objetos y una capa por objeto
+outputs: [combined]
+
+# Qué recortar en los vídeos, y en los .sammie que no tengan puntos guardados.
+selection:
+  text: "person"         # En inglés. Varias cosas, separadas por comas: "person, dog"
+  objects: all           # all, largest, o un número: los N con más puntuación
+  expected: null         # Cuántos debe haber. Si hay otro número, el plano queda por revisar
+  threshold: 0.35        # Puntuación mínima, de 0 a 1
+
+# Ajustes de Sammie para los vídeos. Los .sammie conservan los suyos.
+settings:
+  sam_model: Large       # Base, Large, Efficient, Anime
+  grow: 18
+  matany_model: VideoMaMa  # VideoMaMa, MatAnyone, MatAnyone2, MatAnyone-E
+  matany_res: 1080
+
+# Cambios para algunos planos. El patrón se compara con la ruta dentro de input_dir, con sus
+# mayúsculas; * también incluye subcarpetas. Si coinciden varias, gana la última.
+exceptions: []
+#  - pattern: "entrevistas/*"
+#    selection: {objects: largest}
+#  - pattern: "coches/plano_03.mov"
+#    selection: {text: "red car", expected: 1}
+#    settings: {grow: 0}
+
+# Archivos que no son planos, como los mattes que Sammie exporta junto al vídeo.
+exclude:
+  - "*-Matting-*"
+  - "*-Segmentation-*"
+  - "*-ObjectRemoval*"
+
+job_retries: 1
+stall_timeout: 1800  # Segundos sin noticias de Sammie antes de darlo por bloqueado
+state_file: "queue_state.json"
+log_file: "sammie_queue.log"

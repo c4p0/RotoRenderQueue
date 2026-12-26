@@ -1,7 +1,9 @@
+import ast
 import errno
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -17,6 +19,7 @@ import numpy as np
 import yaml
 
 from roto_render_queue import main as queue
+from roto_render_queue import messages
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -42,11 +45,11 @@ def write_png(
         if unequal_rgb:
             image[:, :, 2] = np.iinfo(dtype).max
     if not cv2.imwrite(str(path), image, [cv2.IMWRITE_PNG_COMPRESSION, 4]):
-        raise RuntimeError(f"No se pudo crear PNG de prueba: {path}")
+        raise RuntimeError(f"Could not create the test PNG: {path}")
 
 
 class QueueFixture:
-    def __init__(self, root: Path, project_names=("b/proyecto.sammie", "a/proyecto.sammie")):
+    def __init__(self, root: Path, project_names=("b/project.sammie", "a/project.sammie")):
         self.root = root
         self.projects = root / "projects"
         self.outputs = root / "outputs"
@@ -62,14 +65,14 @@ class QueueFixture:
             project.write_bytes(("project:" + name).encode("utf-8"))
         self.config_path.parent.mkdir(parents=True)
         self.data = {
-            "directorio_base": str(self.projects),
-            "directorio_salida_base": str(self.outputs),
-            "ruta_sammie": str(self.sammie),
-            "seleccion": {"texto": "person"},
-            "ajustes": {"sam_model": "Large", "grow": 18, "matany_model": "VideoMaMa"},
-            "reintentos_trabajo": 1,
-            "archivo_estado": "estado.json",
-            "archivo_log": "cola.log",
+            "input_dir": str(self.projects),
+            "output_dir": str(self.outputs),
+            "sammie_path": str(self.sammie),
+            "selection": {"text": "person"},
+            "settings": {"sam_model": "Large", "grow": 18, "matany_model": "VideoMaMa"},
+            "job_retries": 1,
+            "state_file": "state.json",
+            "log_file": "queue.log",
         }
         self.write_config()
 
@@ -81,30 +84,30 @@ class ConfigAndDiscoveryTests(unittest.TestCase):
     def test_config_is_strict_and_translates_the_selection(self):
         with tempfile.TemporaryDirectory(prefix="sammie-queue-config-") as folder:
             fixture = QueueFixture(Path(folder), project_names=("shot/project.sammie",))
-            fixture.data["seleccion"] = {"texto": "person", "objetos": "mayor", "esperados": 1, "umbral": 0.4}
+            fixture.data["selection"] = {"text": "person", "objects": "largest", "expected": 1, "threshold": 0.4}
             fixture.write_config()
             config = queue.load_config(fixture.config_path)
             self.assertEqual(
                 config.selection, {"text": "person", "objects": "largest", "expected": 1, "threshold": 0.4}
             )
-            self.assertEqual(config.state_file, fixture.config_path.parent / "estado.json")
-            self.assertEqual(config.log_file, fixture.config_path.parent / "cola.log")
+            self.assertEqual(config.state_file, fixture.config_path.parent / "state.json")
+            self.assertEqual(config.log_file, fixture.config_path.parent / "queue.log")
             self.assertEqual(config.python, fixture.sammie / ".venv" / "bin" / "python")
 
             good = dict(fixture.data)
             for key, value, error in (
-                ("clave_desconocida", True, "no admitidas"),
-                ("servidor_samosa", {}, "version con Samosa"),
-                ("seleccion", {}, "texto es obligatorio"),
-                ("seleccion", {"texto": "person", "objetos": "uno"}, "todos, mayor"),
-                ("seleccion", {"texto": "person", "objetos": True}, "todos, mayor"),
-                ("seleccion", {"texto": "person", "umbral": 1}, "menor que 1"),
-                ("seleccion", {"texto": "person", "esperados": 0}, "mayor que cero"),
-                ("excepciones", [{"seleccion": {}}], "faltan: patron"),
-                ("excluir", "*.mov", "lista de textos"),
-                ("salidas", ["juntos", "tiff"], "una o mas de"),
-                ("salidas", [], "una o mas de"),
-                ("ruta_sammie", str(fixture.projects), "sammie/headless.py"),
+                ("unknown_key", True, "not allowed"),
+                ("servidor_samosa", {}, "Samosa version"),
+                ("selection", {}, "text is required"),
+                ("selection", {"text": "person", "objects": "one"}, "all, largest"),
+                ("selection", {"text": "person", "objects": True}, "all, largest"),
+                ("selection", {"text": "person", "threshold": 1}, "less than 1"),
+                ("selection", {"text": "person", "expected": 0}, "more than zero"),
+                ("exceptions", [{"selection": {}}], "missing: pattern"),
+                ("exclude", "*.mov", "list of texts"),
+                ("outputs", ["combined", "tiff"], "one or more of"),
+                ("outputs", [], "one or more of"),
+                ("sammie_path", str(fixture.projects), "sammie/headless.py"),
             ):
                 with self.subTest(key=key, value=value):
                     fixture.data = {**good, key: value}
@@ -115,9 +118,9 @@ class ConfigAndDiscoveryTests(unittest.TestCase):
     def test_last_matching_exception_wins_and_projects_keep_their_settings(self):
         with tempfile.TemporaryDirectory(prefix="sammie-queue-exceptions-") as folder:
             fixture = QueueFixture(Path(folder), project_names=("day/a.mov", "day/b.mov", "c.sammie"))
-            fixture.data["excepciones"] = [
-                {"patron": "day/*", "seleccion": {"texto": "car"}, "ajustes": {"grow": 0}},
-                {"patron": "day/b.mov", "seleccion": {"esperados": 2}, "ajustes": {"grow": 5}},
+            fixture.data["exceptions"] = [
+                {"pattern": "day/*", "selection": {"text": "car"}, "settings": {"grow": 0}},
+                {"pattern": "day/b.mov", "selection": {"expected": 2}, "settings": {"grow": 5}},
             ]
             fixture.write_config()
             clips = {p.identifier: p for p in queue.discover_projects(queue.load_config(fixture.config_path))}
@@ -139,16 +142,16 @@ class ConfigAndDiscoveryTests(unittest.TestCase):
             fixture = QueueFixture(Path(folder), project_names=(
                 "one.mov", "one.sammie", "two.MP4", "two-Matting-Alpha.mov", "notes.txt", ".hidden.mov",
             ))
-            fixture.data["excluir"] = ["*-Matting-*"]
+            fixture.data["exclude"] = ["*-Matting-*"]
             fixture.write_config()
             projects = queue.discover_projects(queue.load_config(fixture.config_path))
             self.assertEqual([p.identifier for p in projects], ["one.sammie", "two.MP4"])
 
     def test_scan_rejects_outputs_that_collide_or_nest(self):
         for names, error in (
-            (("one.mov", "one.mp4"), "misma salida"),
-            (("one.mov", "one/two.mov"), "quedaria dentro"),
-            (("vista_previa/one.mov",), "reservado"),
+            (("one.mov", "one.mp4"), "same output"),
+            (("one.mov", "one/two.mov"), "would be inside"),
+            (("preview/one.mov",), "reserved"),
         ):
             with self.subTest(names=names), tempfile.TemporaryDirectory(prefix="sammie-queue-nest-") as folder:
                 fixture = QueueFixture(Path(folder), project_names=names)
@@ -162,10 +165,10 @@ class ConfigAndDiscoveryTests(unittest.TestCase):
             projects = queue.discover_projects(config)
             self.assertGreaterEqual(len(projects), 2)
             self.assertEqual([project.identifier for project in projects], [
-                "a/proyecto.sammie", "b/proyecto.sammie"
+                "a/project.sammie", "b/project.sammie"
             ])
-            self.assertEqual(projects[0].output_dir, fixture.outputs / "a" / "proyecto")
-            self.assertEqual(projects[1].output_dir, fixture.outputs / "b" / "proyecto")
+            self.assertEqual(projects[0].output_dir, fixture.outputs / "a" / "project")
+            self.assertEqual(projects[1].output_dir, fixture.outputs / "b" / "project")
 
     def test_scan_rejects_symlink_project_instead_of_leaving_the_census_vacuous(self):
         with tempfile.TemporaryDirectory(prefix="sammie-queue-link-") as folder:
@@ -174,8 +177,130 @@ class ConfigAndDiscoveryTests(unittest.TestCase):
                 fixture.projects / "real" / "project.sammie",
                 fixture.projects / "linked.sammie",
             )
-            with self.assertRaisesRegex(queue.QueueError, "symlink"):
+            with self.assertRaisesRegex(queue.QueueError, "[Ss]ymlink"):
                 queue.discover_projects(queue.load_config(fixture.config_path))
+
+
+class LanguageTests(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(messages.set_language, "en")
+
+    def test_every_message_has_a_spanish_version_with_the_same_values(self):
+        tree = ast.parse((ROOT / "roto_render_queue" / "main.py").read_text(encoding="utf-8"))
+        calls = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "tr"
+        ]
+        self.assertGreater(len(calls), 100)
+        used = set()
+        for call in calls:
+            text = ast.literal_eval(call.args[0])
+            used.add(text)
+            fields = set(re.findall(r"\{(\w+)", text))
+            with self.subTest(text=text):
+                self.assertEqual(fields, {keyword.arg for keyword in call.keywords})
+        self.assertEqual(used, set(messages.SPANISH))
+        for text, spanish in messages.SPANISH.items():
+            with self.subTest(text=text):
+                pattern = r"\{[^}]+\}"
+                self.assertEqual(sorted(re.findall(pattern, text)), sorted(re.findall(pattern, spanish)))
+                # The logger fills these in order
+                pattern = r"%[.\d]*[sdf]"
+                self.assertEqual(re.findall(pattern, text), re.findall(pattern, spanish))
+
+    def test_both_example_configurations_differ_only_in_language(self):
+        english, spanish = (
+            yaml.safe_load((ROOT / name).read_text(encoding="utf-8"))
+            for name in ("config.example.yaml", "config.example.es.yaml")
+        )
+        self.assertEqual((english.pop("language"), spanish.pop("language")), ("en", "es"))
+        for example in (english, spanish):
+            for key in ("input_dir", "output_dir", "sammie_path"):
+                self.assertTrue(example.pop(key).startswith("/"))
+        self.assertEqual(english, spanish)
+        with tempfile.TemporaryDirectory(prefix="sammie-queue-example-") as folder:
+            fixture = QueueFixture(Path(folder), project_names=("shot.mov",))
+            paths = {key: fixture.data[key] for key in ("input_dir", "output_dir", "sammie_path")}
+            fixture.data = {**english, **paths}
+            fixture.write_config()
+            self.assertEqual(queue.load_config(fixture.config_path).selection["threshold"], 0.35)
+
+    def test_the_language_applies_to_errors_reports_and_preview(self):
+        logger = logging.getLogger("sammie_batch_queue.language_tests")
+        logger.handlers.clear()
+        logger.addHandler(logging.NullHandler())
+        with tempfile.TemporaryDirectory(prefix="sammie-queue-language-") as folder:
+            fixture = QueueFixture(Path(folder), project_names=("shot.mov", "nobody.mov"))
+            fixture.data["language"] = "es"
+            fixture.write_config()
+            config = queue.load_config(fixture.config_path)
+            page, _ = queue.BatchQueue(config, logger, threading.Event()).preview()
+            text = page.read_text(encoding="utf-8")
+            self.assertIn('<html lang="es">', text)
+            self.assertIn("Revisar", text)
+            summary = queue.BatchQueue(config, logger, threading.Event()).run()
+            self.assertEqual((summary.completed, summary.review), (1, 1))
+            self.assertIn("Dimensiones: 64x48", (fixture.outputs / "shot" / "report.txt").read_text(encoding="utf-8"))
+            text = (fixture.outputs / "queue_summary.md").read_text(encoding="utf-8")
+            self.assertIn("1 completados", text)
+            self.assertIn("Hay planos por revisar", text)
+
+            # The language does not change the result, so nothing is repeated
+            fixture.data["language"] = "en"
+            fixture.write_config()
+            config = queue.load_config(fixture.config_path)
+            again = queue.BatchQueue(config, logger, threading.Event()).run()
+            self.assertEqual((again.completed, again.skipped, again.review), (0, 1, 1))
+
+            fixture.data["language"] = "fr"
+            fixture.write_config()
+            with self.assertRaisesRegex(queue.ConfigError, "en, es"):
+                queue.load_config(fixture.config_path)
+
+    def test_the_first_configurations_in_spanish_still_work(self):
+        with tempfile.TemporaryDirectory(prefix="sammie-queue-old-names-") as folder:
+            fixture = QueueFixture(Path(folder), project_names=("shot.mov",))
+            fixture.data.update(
+                selection={"text": "person", "objects": "largest", "expected": 1, "threshold": 0.4},
+                outputs=["combined", "separate"], exclude=["*-Matting-*"], stall_timeout=60,
+                exceptions=[{"pattern": "shot*", "selection": {"objects": "all"}, "settings": {"grow": 0}}],
+            )
+            fixture.write_config()
+            new = queue.load_config(fixture.config_path)
+            fixture.data = {
+                "directorio_base": str(fixture.projects),
+                "directorio_salida_base": str(fixture.outputs),
+                "ruta_sammie": str(fixture.sammie),
+                "salidas": ["juntos", "separados"],
+                "seleccion": {"texto": "person", "objetos": "mayor", "esperados": 1, "umbral": 0.4},
+                "ajustes": {"sam_model": "Large", "grow": 18, "matany_model": "VideoMaMa"},
+                "excepciones": [{"patron": "shot*", "seleccion": {"objetos": "todos"}, "ajustes": {"grow": 0}}],
+                "excluir": ["*-Matting-*"],
+                "reintentos_trabajo": 1,
+                "tiempo_sin_progreso": 60,
+                "archivo_estado": "state.json",
+                "archivo_log": "queue.log",
+            }
+            fixture.write_config()
+            self.assertEqual(queue.load_config(fixture.config_path), new)
+            self.assertEqual(messages.tr("none"), "ninguno")
+
+            del fixture.data["archivo_estado"]
+            fixture.write_config()
+            self.assertEqual(queue.load_config(fixture.config_path).state_file.name, "estado_cola.json")
+
+            fixture.data["settings"] = {}
+            fixture.write_config()
+            with self.assertRaisesRegex(queue.ConfigError, "settings está repetida"):
+                queue.load_config(fixture.config_path)
+
+    def test_a_finished_output_with_the_old_report_name_is_accepted(self):
+        with tempfile.TemporaryDirectory(prefix="sammie-queue-old-report-") as folder:
+            root = Path(folder)
+            (root / "combined").mkdir()
+            write_png(root / "combined" / "matte.0000.png")
+            (root / "reporte.txt").write_text("Reporte de cola Sammie", encoding="utf-8")
+            self.assertEqual(queue.validate_completed_output(root, ["combined"], 1, 64, 48).frame_count, 1)
 
 
 class StateAndOutputTests(unittest.TestCase):
@@ -196,12 +321,12 @@ class StateAndOutputTests(unittest.TestCase):
 
     def test_state_from_the_samosa_versions_is_rejected_with_guidance(self):
         with tempfile.TemporaryDirectory(prefix="sammie-queue-state-old-") as folder:
-            path = Path(folder) / "estado.json"
+            path = Path(folder) / "state.json"
             for version in (1, 2):
                 path.write_text(
                     json.dumps({"schema_version": version, "projects": {}}), encoding="utf-8"
                 )
-                with self.assertRaisesRegex(queue.QueueError, "Samosa.*mueva"):
+                with self.assertRaisesRegex(queue.QueueError, "Samosa.*move"):
                     queue.StateStore(path)
 
     def test_png_validation_has_positive_floor_and_detects_a_missing_middle_frame(self):
@@ -214,16 +339,16 @@ class StateAndOutputTests(unittest.TestCase):
             self.assertGreater(report.total_bytes, 0)
             self.assertEqual((report.width, report.height), (64, 48))
             (root / "matte.0001.png").unlink()
-            with self.assertRaisesRegex(queue.QueueError, "incompleta"):
+            with self.assertRaisesRegex(queue.QueueError, "Incomplete"):
                 queue.validate_sequence(root, 3, 64, 48)
 
     def test_png_validation_rejects_duplicate_bad_name_and_unexpected_exr(self):
         with tempfile.TemporaryDirectory(prefix="sammie-queue-png-names-") as folder:
             root = Path(folder)
             for case, files, error in (
-                ("duplicate", ("a.0000.png", "b.0000.png"), "duplicado"),
-                ("bad-name", ("matte.png",), "no secuencial"),
-                ("unexpected-exr", ("matte.0000.exr",), "inesperado"),
+                ("duplicate", ("a.0000.png", "b.0000.png"), "Duplicate"),
+                ("bad-name", ("matte.png",), "without a frame number"),
+                ("unexpected-exr", ("matte.0000.exr",), "Unexpected"),
             ):
                 with self.subTest(case=case):
                     case_root = root / case
@@ -241,11 +366,11 @@ class StateAndOutputTests(unittest.TestCase):
             root = Path(folder)
             empty_sequence = root / "empty-sequence"
             empty_sequence.mkdir()
-            with self.assertRaisesRegex(queue.QueueError, "no contiene datos"):
+            with self.assertRaisesRegex(queue.QueueError, "has no data"):
                 queue.validate_sequence(empty_sequence, 1, 64, 48)
             for case, payload, error in (
-                ("empty", b"", "vacio"),
-                ("corrupt", b"not-a-png", "ilegible"),
+                ("empty", b"", "Empty"),
+                ("corrupt", b"not-a-png", "Unreadable"),
             ):
                 with self.subTest(case=case):
                     case_root = root / case
@@ -258,9 +383,9 @@ class StateAndOutputTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="sammie-queue-png-channels-") as folder:
             root = Path(folder)
             for case, channels, dtype, unequal, error in (
-                ("grayscale", 1, np.uint8, False, "tres canales"),
-                ("rgba", 4, np.uint8, False, "tres canales"),
-                ("colored-rgb", 3, np.uint8, True, "escala de grises"),
+                ("grayscale", 1, np.uint8, False, "three RGB channels"),
+                ("rgba", 4, np.uint8, False, "three RGB channels"),
+                ("colored-rgb", 3, np.uint8, True, "grayscale"),
                 ("uint16", 3, np.uint16, False, "uint8"),
             ):
                 with self.subTest(case=case):
@@ -282,13 +407,13 @@ class StateAndOutputTests(unittest.TestCase):
             inconsistent.mkdir()
             write_png(inconsistent / "matte.0000.png")
             write_png(inconsistent / "matte.0001.png", width=32)
-            with self.assertRaisesRegex(queue.QueueError, "inconsistentes"):
+            with self.assertRaisesRegex(queue.QueueError, "Inconsistent"):
                 queue.validate_sequence(inconsistent, 2, 64, 48)
 
             wrong = root / "wrong"
             wrong.mkdir()
             write_png(wrong / "matte.0000.png", width=32)
-            with self.assertRaisesRegex(queue.QueueError, "distintas de las esperadas"):
+            with self.assertRaisesRegex(queue.QueueError, "not the expected"):
                 queue.validate_sequence(wrong, 1, 64, 48)
 
     def test_png_validation_observes_an_already_requested_interruption(self):
@@ -297,7 +422,7 @@ class StateAndOutputTests(unittest.TestCase):
             write_png(root / "matte.0000.png")
             stop_event = threading.Event()
             stop_event.set()
-            with self.assertRaisesRegex(queue.InterruptedRun, "validando"):
+            with self.assertRaisesRegex(queue.InterruptedRun, "validating"):
                 queue.validate_sequence(root, 1, 64, 48, stop_event)
 
     def test_cross_filesystem_promotion_validates_copy_before_atomic_rename(self):
@@ -348,10 +473,10 @@ class StateAndOutputTests(unittest.TestCase):
                 mock.patch.object(
                     queue,
                     "validate_sequence",
-                    side_effect=queue.QueueError("copia deliberadamente invalida"),
+                    side_effect=queue.QueueError("deliberately invalid copy"),
                 ),
             ):
-                with self.assertRaisesRegex(queue.QueueError, "deliberadamente invalida"):
+                with self.assertRaisesRegex(queue.QueueError, "deliberately invalid"):
                     queue.promote_output(source, destination, ["combined"], 1, 64, 48)
 
             self.assertTrue(source.is_dir())
@@ -378,7 +503,7 @@ class ProcessLifecycleTests(unittest.TestCase):
                 first.state.mark_running(project)
                 state_before = config.state_file.read_bytes()
 
-                with self.assertRaisesRegex(queue.QueueError, "Otra instancia"):
+                with self.assertRaisesRegex(queue.QueueError, "Another instance"):
                     queue.BatchQueue(config, self.logger(), threading.Event())
 
                 self.assertEqual(config.state_file.read_bytes(), state_before)
@@ -389,7 +514,7 @@ class ProcessLifecycleTests(unittest.TestCase):
 
     def run_fake(self, folder, name, stop_event=None, stall=1800):
         fixture = QueueFixture(Path(folder), project_names=(name,))
-        fixture.data["tiempo_sin_progreso"] = stall
+        fixture.data["stall_timeout"] = stall
         fixture.write_config()
         config = queue.load_config(fixture.config_path)
         project = queue.discover_projects(config)[0]
@@ -410,13 +535,13 @@ class ProcessLifecycleTests(unittest.TestCase):
                 }, stop_event or threading.Event())
         finally:
             self.assertEqual(len(started), 1)
-            self.assertIsNotNone(started[0].returncode, "El proceso de Sammie sigue vivo")
+            self.assertIsNotNone(started[0].returncode, "The Sammie process is still alive")
 
     def test_runner_reports_crashes_garbage_and_silence_and_leaves_no_process(self):
         for name, error in (
-            ("crash.mov", "sin resultado con codigo 7"),
-            ("garbage.mov", "no valido"),
-            ("silent.mov", "sin progreso"),
+            ("crash.mov", "without a result, with code 7"),
+            ("garbage.mov", "Invalid message"),
+            ("silent.mov", "no progress"),
         ):
             with (
                 self.subTest(name=name),
@@ -456,13 +581,13 @@ class FakeProcessIntegrationTests(unittest.TestCase):
             self.assertEqual(first.discovered, 2)
             self.assertEqual(first.completed, 2)
             self.assertEqual(first.failed, 0)
-            for output in (fixture.outputs / "a" / "proyecto", fixture.outputs / "b" / "proyecto"):
-                self.assertTrue((output / "reporte.txt").is_file())
-                report_text = (output / "reporte.txt").read_text(encoding="utf-8")
-                self.assertIn("Tipo de salida: Matting-Matte", report_text)
-                self.assertIn("Salidas: combined", report_text)
+            for output in (fixture.outputs / "a" / "project", fixture.outputs / "b" / "project"):
+                self.assertTrue((output / "report.txt").is_file())
+                report_text = (output / "report.txt").read_text(encoding="utf-8")
+                self.assertIn("Output type: Matting-Matte", report_text)
+                self.assertIn("Outputs: combined", report_text)
                 self.assertIn("Frames: 3", report_text)
-                self.assertIn("Dimensiones: 64x48", report_text)
+                self.assertIn("Dimensions: 64x48", report_text)
                 report = queue.validate_sequence(output / "combined", 3, 64, 48)
                 self.assertEqual(report.frame_count, 3)
                 self.assertGreater(report.total_bytes, 0)
@@ -471,7 +596,7 @@ class FakeProcessIntegrationTests(unittest.TestCase):
             self.assertEqual(state["queue"]["terminal_state"], "complete")
             self.assertGreater(state["queue"]["wall_clock_seconds"], 0)
             self.assertGreater(state["queue"]["accumulated_processing_seconds"], 0)
-            self.assertEqual(set(state["projects"]), {"a/proyecto.sammie", "b/proyecto.sammie"})
+            self.assertEqual(set(state["projects"]), {"a/project.sammie", "b/project.sammie"})
             self.assertTrue(all(
                 record["status"] == "completed" for record in state["projects"].values()
             ))
@@ -480,7 +605,7 @@ class FakeProcessIntegrationTests(unittest.TestCase):
                 for record in state["projects"].values()
             ))
             aggregate_json = json.loads(
-                (fixture.outputs / "resumen_cola.json").read_text(encoding="utf-8")
+                (fixture.outputs / "queue_summary.json").read_text(encoding="utf-8")
             )
             self.assertEqual(aggregate_json["terminal_state"], "complete")
             self.assertEqual(aggregate_json["projects_discovered"], 2)
@@ -491,20 +616,20 @@ class FakeProcessIntegrationTests(unittest.TestCase):
             self.assertEqual(aggregate_json["frames_processed_historical_total"], 6)
             self.assertGreater(aggregate_json["total_bytes"], 0)
             self.assertGreater(aggregate_json["average_fps"], 0)
-            aggregate_markdown = (fixture.outputs / "resumen_cola.md").read_text(encoding="utf-8")
-            self.assertIn("# Resumen de cola de render", aggregate_markdown)
-            self.assertIn("Frames en esta ejecucion: 6 procesados, 0 reutilizados", aggregate_markdown)
+            aggregate_markdown = (fixture.outputs / "queue_summary.md").read_text(encoding="utf-8")
+            self.assertIn("# Render queue summary", aggregate_markdown)
+            self.assertIn("Frames in this run: 6 processed, 0 reused", aggregate_markdown)
             self.assertEqual(list((fixture.outputs / ".staging").iterdir()), [])
 
             mtimes = {path: path.stat().st_mtime_ns for path in fixture.outputs.rglob("*.png")}
-            with mock.patch.object(queue.SammieRunner, "run", side_effect=AssertionError("no debe ejecutarse")):
+            with mock.patch.object(queue.SammieRunner, "run", side_effect=AssertionError("must not run")):
                 second = queue.BatchQueue(config, self.logger(), threading.Event()).run()
             self.assertEqual(second.discovered, 2)
             self.assertEqual(second.completed, 0)
             self.assertEqual(second.skipped, 2)
             self.assertEqual(mtimes, {path: path.stat().st_mtime_ns for path in mtimes})
             second_report = json.loads(
-                (fixture.outputs / "resumen_cola.json").read_text(encoding="utf-8")
+                (fixture.outputs / "queue_summary.json").read_text(encoding="utf-8")
             )
             self.assertEqual(second_report["frames_processed_this_run"], 0)
             self.assertEqual(second_report["frames_reused_this_run"], 6)
@@ -530,11 +655,11 @@ class FakeProcessIntegrationTests(unittest.TestCase):
             self.assertGreaterEqual(state["projects"]["slow.sammie"]["attempts"], 1)
             self.assertEqual(state["queue"]["terminal_state"], "interrupted")
             aggregate_json = json.loads(
-                (fixture.outputs / "resumen_cola.json").read_text(encoding="utf-8")
+                (fixture.outputs / "queue_summary.json").read_text(encoding="utf-8")
             )
             self.assertEqual(aggregate_json["terminal_state"], "interrupted")
             self.assertTrue(aggregate_json["terminal_message"])
-            self.assertIn("interrump", (fixture.outputs / "resumen_cola.md").read_text(encoding="utf-8"))
+            self.assertIn("Interrupted", (fixture.outputs / "queue_summary.md").read_text(encoding="utf-8"))
             self.assertEqual(list((fixture.outputs / ".staging").iterdir()), [])
 
     def test_retry_uses_a_new_process_and_second_attempt_completes(self):
@@ -551,24 +676,24 @@ class FakeProcessIntegrationTests(unittest.TestCase):
             self.assertEqual(record["status"], "completed")
             self.assertGreater(record["processing_seconds_this_run"], 0)
             aggregate = json.loads(
-                (fixture.outputs / "resumen_cola.json").read_text(encoding="utf-8")
+                (fixture.outputs / "queue_summary.json").read_text(encoding="utf-8")
             )
             self.assertEqual(
                 aggregate["processing_seconds_this_run"],
                 record["processing_seconds_this_run"],
             )
-            self.assertTrue((fixture.outputs / "retry" / "reporte.txt").is_file())
+            self.assertTrue((fixture.outputs / "retry" / "report.txt").is_file())
 
     def test_sammie_results_have_negative_controls(self):
         for name, error in (
-            ("invalid-size.mov", "width y height positivos"),
-            ("invalid-count.mov", "reporto 2 frames"),
-            ("missing-frame.mov", "incompleta"),
-            ("extra-folder.mov", "inesperadas"),
+            ("invalid-size.mov", "positive total_frames, width and height"),
+            ("invalid-count.mov", "reported 2 frames"),
+            ("missing-frame.mov", "Incomplete"),
+            ("extra-folder.mov", "Unexpected"),
         ):
             with self.subTest(name=name), tempfile.TemporaryDirectory(prefix="sammie-queue-result-") as folder:
                 fixture = QueueFixture(Path(folder), project_names=(name,))
-                fixture.data["reintentos_trabajo"] = 0
+                fixture.data["job_retries"] = 0
                 fixture.write_config()
                 config = queue.load_config(fixture.config_path)
                 summary = queue.BatchQueue(config, self.logger(), threading.Event()).run()
@@ -580,7 +705,7 @@ class FakeProcessIntegrationTests(unittest.TestCase):
     def test_the_three_outputs_are_validated_and_resumed(self):
         with tempfile.TemporaryDirectory(prefix="sammie-queue-outputs-") as folder:
             fixture = QueueFixture(Path(folder), project_names=("shot.mov",))
-            fixture.data["salidas"] = ["exr", "separados", "juntos"]
+            fixture.data["outputs"] = ["exr", "separate", "combined"]
             fixture.write_config()
             exr = np.zeros((48, 64, 3), np.float32)
             exr[:, :20] = 0.5
@@ -590,7 +715,7 @@ class FakeProcessIntegrationTests(unittest.TestCase):
             self.assertEqual((first.completed, first.failed), (1, 0))
             shot = fixture.outputs / "shot"
             self.assertEqual(
-                sorted(p.name for p in shot.iterdir()), ["combined", "exr", "object_0", "reporte.txt"]
+                sorted(p.name for p in shot.iterdir()), ["combined", "exr", "object_0", "report.txt"]
             )
             second = queue.BatchQueue(config, self.logger(), threading.Event()).run()
             self.assertEqual(second.skipped, 1)
@@ -599,15 +724,15 @@ class FakeProcessIntegrationTests(unittest.TestCase):
             third = queue.BatchQueue(config, self.logger(), threading.Event()).run()
             self.assertEqual(third.failed, 1)
             state = json.loads(config.state_file.read_text(encoding="utf-8"))
-            self.assertIn("fuera de 0 a 1", state["projects"]["shot.mov"]["error"])
+            self.assertIn("outside 0 to 1", state["projects"]["shot.mov"]["error"])
 
     def test_a_wrong_setting_stops_the_queue_before_any_render(self):
         with tempfile.TemporaryDirectory(prefix="sammie-queue-setting-") as folder:
             fixture = QueueFixture(Path(folder), project_names=("a.mov", "b.mov"))
-            fixture.data["ajustes"]["gorw"] = 3
+            fixture.data["settings"]["gorw"] = 3
             fixture.write_config()
             config = queue.load_config(fixture.config_path)
-            with mock.patch.object(queue.SammieRunner, "run", side_effect=AssertionError("no debe ejecutarse")):
+            with mock.patch.object(queue.SammieRunner, "run", side_effect=AssertionError("must not run")):
                 with self.assertRaisesRegex(queue.ConfigError, "a.mov: Unknown setting: gorw"):
                     queue.BatchQueue(config, self.logger(), threading.Event()).run()
 
@@ -618,26 +743,26 @@ class FakeProcessIntegrationTests(unittest.TestCase):
             first = queue.BatchQueue(config, self.logger(), threading.Event()).run()
             self.assertEqual((first.completed, first.review, first.failed), (2, 1, 0))
             self.assertFalse((fixture.outputs / "nobody").exists())
-            self.assertTrue((fixture.outputs / "vista_previa" / "nobody.mov.jpg").is_file())
+            self.assertTrue((fixture.outputs / "preview" / "nobody.mov.jpg").is_file())
             state = json.loads(config.state_file.read_text(encoding="utf-8"))
             self.assertEqual(state["projects"]["nobody.mov"]["status"], "review")
             self.assertEqual(state["projects"]["nobody.mov"]["attempts"], 1)
-            report = json.loads((fixture.outputs / "resumen_cola.json").read_text(encoding="utf-8"))
+            report = json.loads((fixture.outputs / "queue_summary.json").read_text(encoding="utf-8"))
             self.assertEqual((report["terminal_state"], report["projects_review"]), ("review", 1))
-            self.assertIn("objects changes", (fixture.outputs / "resumen_cola.md").read_text(encoding="utf-8"))
-            self.assertIn("objects changes", (fixture.outputs / "crowd" / "reporte.txt").read_text(encoding="utf-8"))
+            self.assertIn("objects changes", (fixture.outputs / "queue_summary.md").read_text(encoding="utf-8"))
+            self.assertIn("objects changes", (fixture.outputs / "crowd" / "report.txt").read_text(encoding="utf-8"))
 
-            # Sin cambios no se repite; con otra seleccion para ese plano, si, y solo ese
+            # Without changes it is not repeated; with another selection for that clip it is, and only that one
             second = queue.BatchQueue(config, self.logger(), threading.Event()).run()
             self.assertEqual((second.completed, second.skipped, second.review), (0, 2, 1))
             (fixture.projects / "nobody.sammie").write_bytes(b"project")
             third = queue.BatchQueue(config, self.logger(), threading.Event()).run()
             self.assertEqual((third.completed, third.skipped, third.review), (0, 2, 1))
-            fixture.data["excepciones"] = [{"patron": "nobody.*", "seleccion": {"texto": "dog"}}]
+            fixture.data["exceptions"] = [{"pattern": "nobody.*", "selection": {"text": "dog"}}]
             fixture.write_config()
             config = queue.load_config(fixture.config_path)
             with mock.patch.object(
-                queue.SammieRunner, "run", side_effect=queue.ReviewNeeded("otra vez")
+                queue.SammieRunner, "run", side_effect=queue.ReviewNeeded("again")
             ) as run:
                 queue.BatchQueue(config, self.logger(), threading.Event()).run()
             self.assertEqual(run.call_count, 1)
@@ -655,11 +780,11 @@ class FakeProcessIntegrationTests(unittest.TestCase):
             self.assertLess(text.index("crash.mov"), text.index("nobody.mov"))
             self.assertLess(text.index("nobody.mov"), text.index("a &amp; b.mov"))
             self.assertIn('src="a%20%26%20b.mov.jpg"', text)
-            self.assertIn("Puntos guardados", text)
+            self.assertIn("Saved points", text)
             self.assertTrue((page.parent / "day" / "saved.sammie.jpg").is_file())
             self.assertFalse(config.state_file.exists())
-            self.assertEqual(sorted(p.name for p in fixture.outputs.iterdir()), [".staging", "vista_previa"])
-            # Deja libre el lock para el render
+            self.assertEqual(sorted(p.name for p in fixture.outputs.iterdir()), [".staging", "preview"])
+            # Leaves the lock free for the render
             queue.BatchQueue(config, self.logger(), threading.Event()).process_lock.release()
 
     def test_project_changed_during_render_is_not_promoted_or_marked_complete(self):
@@ -667,7 +792,7 @@ class FakeProcessIntegrationTests(unittest.TestCase):
             fixture = QueueFixture(
                 Path(folder), project_names=("changes-during-render.sammie",)
             )
-            fixture.data["reintentos_trabajo"] = 0
+            fixture.data["job_retries"] = 0
             fixture.write_config()
             config = queue.load_config(fixture.config_path)
             original_hash = queue.hash_file(fixture.projects / "changes-during-render.sammie")
@@ -681,7 +806,7 @@ class FakeProcessIntegrationTests(unittest.TestCase):
                 original_hash,
             )
             state = json.loads(config.state_file.read_text(encoding="utf-8"))
-            self.assertIn("cambio durante", state["projects"]["changes-during-render.sammie"]["error"])
+            self.assertIn("changed during", state["projects"]["changes-during-render.sammie"]["error"])
             self.assertFalse((fixture.outputs / "changes-during-render").exists())
 
     def test_resume_rejects_completed_output_when_report_is_missing(self):
@@ -690,12 +815,12 @@ class FakeProcessIntegrationTests(unittest.TestCase):
             config = queue.load_config(fixture.config_path)
             first = queue.BatchQueue(config, self.logger(), threading.Event()).run()
             self.assertEqual(first.completed, 1)
-            (fixture.outputs / "shot" / "reporte.txt").unlink()
+            (fixture.outputs / "shot" / "report.txt").unlink()
             second = queue.BatchQueue(config, self.logger(), threading.Event()).run()
             self.assertEqual(second.completed, 0)
             self.assertEqual(second.failed, 1)
             state = json.loads(config.state_file.read_text(encoding="utf-8"))
-            self.assertIn("reporte.txt", state["projects"]["shot.sammie"]["error"])
+            self.assertIn("report.txt", state["projects"]["shot.sammie"]["error"])
 
     def test_real_sigint_returns_130_and_persists_the_interruption(self):
         with tempfile.TemporaryDirectory(prefix="sammie-queue-real-sigint-") as folder:
@@ -712,7 +837,7 @@ class FakeProcessIntegrationTests(unittest.TestCase):
                 stderr=subprocess.STDOUT,
                 text=True,
             )
-            state_path = fixture.config_path.parent / "estado.json"
+            state_path = fixture.config_path.parent / "state.json"
             output = ""
             try:
                 deadline = time.monotonic() + 10
@@ -729,7 +854,7 @@ class FakeProcessIntegrationTests(unittest.TestCase):
                             running_seen = True
                             break
                     time.sleep(0.02)
-                self.assertTrue(running_seen, "La prueba no alcanzo un trabajo activo")
+                self.assertTrue(running_seen, "The test did not reach an active job")
                 process.send_signal(queue.signal.SIGINT)
                 output, _ = process.communicate(timeout=20)
             finally:

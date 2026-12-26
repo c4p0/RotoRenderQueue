@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cola serial reanudable que recorta videos y proyectos con Sammie-Roto-2, sin interfaz."""
+"""Resumable serial queue that mattes videos and projects with Sammie-Roto-2, without its interface."""
 
 from __future__ import annotations
 
@@ -28,41 +28,58 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
 
-os.environ.setdefault("OPENCV_IO_ENABLE_OPENEXR", "1")  # OpenCV lo lee al importarse
+os.environ.setdefault("OPENCV_IO_ENABLE_OPENEXR", "1")  # OpenCV reads it when imported
 
 import cv2
 import numpy as np
 import yaml
 
+if __package__:
+    from .messages import set_language, tr
+else:
+    from messages import set_language, tr
 
-MODELOS_MATTING = {"VideoMaMa", "MatAnyone", "MatAnyone2", "MatAnyone-E"}
-EXTENSIONES_VIDEO = {".mp4", ".m4v", ".mkv", ".mov", ".avi", ".webm"}
-EXTENSION_PROYECTO = ".sammie"
-TIPO_SALIDA = "Matting-Matte"
-SALIDAS = {"juntos": "combined", "separados": "separate", "exr": "exr"}
-MODULO_SAMMIE = "sammie.headless"
+
+MATTING_MODELS = {"VideoMaMa", "MatAnyone", "MatAnyone2", "MatAnyone-E"}
+VIDEO_EXTENSIONS = {".mp4", ".m4v", ".mkv", ".mov", ".avi", ".webm"}
+PROJECT_EXTENSION = ".sammie"
+OUTPUT_TYPE = "Matting-Matte"
+OUTPUTS = ("combined", "separate", "exr")
+SAMMIE_MODULE = "sammie.headless"
+LANGUAGES = ("en", "es")
+# Names in the first configurations, which were in Spanish
+OLD_KEYS = {
+    "directorio_base": "input_dir", "directorio_salida_base": "output_dir", "ruta_sammie": "sammie_path",
+    "salidas": "outputs", "seleccion": "selection", "ajustes": "settings", "excepciones": "exceptions",
+    "excluir": "exclude", "reintentos_trabajo": "job_retries", "tiempo_sin_progreso": "stall_timeout",
+    "archivo_estado": "state_file", "archivo_log": "log_file", "patron": "pattern", "texto": "text",
+    "objetos": "objects", "esperados": "expected", "umbral": "threshold",
+}
+OLD_VALUES = {"juntos": "combined", "separados": "separate", "todos": "all", "mayor": "largest"}
 CHECK_TIMEOUT = 60.0
 CANCEL_TIMEOUT = 20.0
 KILL_TIMEOUT = 5.0
 STATE_SCHEMA_VERSION = 3
-PREVIEW_DIR_NAME = "vista_previa"
+PREVIEW_DIR_NAME = "preview"
+REPORT_NAME = "report.txt"
+OLD_REPORT_NAME = "reporte.txt"  # Still accepted in outputs that are already finished
 STAGING_DIR_NAME = ".staging"
 
 
 class QueueError(RuntimeError):
-    """Error operativo esperado de la cola."""
+    """Expected operating error of the queue."""
 
 
 class ConfigError(QueueError):
-    """Configuracion invalida."""
+    """Invalid configuration."""
 
 
 class InterruptedRun(QueueError):
-    """Interrupcion solicitada por el usuario o el sistema."""
+    """Interruption requested by the user or the system."""
 
 
 class ReviewNeeded(QueueError):
-    """La seleccion automatica no esta clara y debe mirarla una persona."""
+    """The automatic selection is unclear and a person has to look at it."""
 
 
 @dataclass(frozen=True)
@@ -92,7 +109,7 @@ class QueueConfig:
 
 @dataclass(frozen=True)
 class Project:
-    """Un plano: un video, o un proyecto .sammie."""
+    """A clip: a video, or a .sammie project."""
     identifier: str
     path: Path
     output_dir: Path
@@ -102,14 +119,15 @@ class Project:
 
     @property
     def is_project(self) -> bool:
-        return self.path.suffix.lower() == EXTENSION_PROYECTO
+        return self.path.suffix.lower() == PROJECT_EXTENSION
 
     def fingerprint(self) -> str:
-        """Huella de todo lo que cambia el resultado, ademas del archivo de entrada."""
+        """Hash of everything that changes the result, besides the input file."""
+        # These names stay as they were: changing them would invalidate the finished clips
         payload = {
             "seleccion": self.selection,
             "ajustes": self.settings,
-            "tipo_salida": TIPO_SALIDA,
+            "tipo_salida": OUTPUT_TYPE,
             "salidas": self.outputs,
         }
         encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -133,8 +151,8 @@ class RunSummary:
     review: int = 0
 
 
-REPORT_JSON_NAME = "resumen_cola.json"
-REPORT_MARKDOWN_NAME = "resumen_cola.md"
+REPORT_JSON_NAME = "queue_summary.json"
+REPORT_MARKDOWN_NAME = "queue_summary.md"
 
 
 def _now() -> str:
@@ -161,7 +179,7 @@ def _duration_text(seconds: float) -> str:
 
 def _mapping(value: object, name: str) -> dict[str, object]:
     if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
-        raise ConfigError(f"{name} debe ser un objeto YAML")
+        raise ConfigError(tr("{name} must be a YAML mapping", name=name))
     return value
 
 
@@ -171,46 +189,46 @@ def _check_keys(mapping: dict[str, object], required: set[str], optional: set[st
     if missing or unknown:
         parts = []
         if missing:
-            parts.append("faltan: " + ", ".join(missing))
+            parts.append(tr("missing: ") + ", ".join(missing))
         if unknown:
-            parts.append("no admitidas: " + ", ".join(unknown))
-        raise ConfigError(f"Claves invalidas en {name} ({'; '.join(parts)})")
+            parts.append(tr("not allowed: ") + ", ".join(unknown))
+        raise ConfigError(tr("Invalid keys in {name} ({problems})", name=name, problems="; ".join(parts)))
 
 
 def _string(mapping: dict[str, object], key: str) -> str:
     value = mapping[key]
     if not isinstance(value, str) or not value.strip():
-        raise ConfigError(f"{key} debe ser texto no vacio")
+        raise ConfigError(tr("{key} must be a non-empty text", key=key))
     return value.strip()
 
 
 def _number(mapping: dict[str, object], key: str, *, allow_zero: bool) -> float:
     value = mapping[key]
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ConfigError(f"{key} debe ser numerico")
+        raise ConfigError(tr("{key} must be a number", key=key))
     number = float(value)
     if not math.isfinite(number):
-        raise ConfigError(f"{key} debe ser finito")
+        raise ConfigError(tr("{key} must be finite", key=key))
     if number < 0 or (not allow_zero and number == 0):
-        qualifier = "no negativo" if allow_zero else "mayor que cero"
-        raise ConfigError(f"{key} debe ser {qualifier}")
+        qualifier = tr("zero or more") if allow_zero else tr("more than zero")
+        raise ConfigError(tr("{key} must be {qualifier}", key=key, qualifier=qualifier))
     return number
 
 
 def _integer(mapping: dict[str, object], key: str, *, allow_zero: bool) -> int:
     value = mapping[key]
     if isinstance(value, bool) or not isinstance(value, int):
-        raise ConfigError(f"{key} debe ser entero")
+        raise ConfigError(tr("{key} must be an integer", key=key))
     if value < 0 or (not allow_zero and value == 0):
-        qualifier = "no negativo" if allow_zero else "mayor que cero"
-        raise ConfigError(f"{key} debe ser {qualifier}")
+        qualifier = tr("zero or more") if allow_zero else tr("more than zero")
+        raise ConfigError(tr("{key} must be {qualifier}", key=key, qualifier=qualifier))
     return value
 
 
 def _absolute_path(mapping: dict[str, object], key: str) -> Path:
     path = Path(_string(mapping, key)).expanduser()
     if not path.is_absolute():
-        raise ConfigError(f"{key} debe ser una ruta absoluta")
+        raise ConfigError(tr("{key} must be an absolute path", key=key))
     return path.resolve(strict=False)
 
 
@@ -225,36 +243,52 @@ def _paths_overlap(left: Path, right: Path) -> bool:
     return left == right or left in right.parents or right in left.parents
 
 
-def _selection(value: object, name: str) -> dict[str, object]:
-    """Traduce una seleccion de la configuracion a la que entiende Sammie."""
-    data = _mapping(value, name)
-    _check_keys(data, set(), {"texto", "objetos", "esperados", "umbral"}, name)
+def _current_names(mapping: dict[str, object], name: str) -> dict[str, object]:
+    """Accept the Spanish names of the first version for the keys and their values."""
     result: dict[str, object] = {}
-    if "texto" in data:
-        result["text"] = _string(data, "texto")
-    if "objetos" in data:
-        objects = data["objetos"]
-        if objects in ("todos", "mayor"):
-            result["objects"] = {"todos": "all", "mayor": "largest"}[str(objects)]
-        elif isinstance(objects, int) and not isinstance(objects, bool) and objects >= 1:
+    for key, value in mapping.items():
+        new_key = OLD_KEYS.get(key, key)
+        if new_key in result:
+            raise ConfigError(tr("{name}.{key} is repeated, with its old name and the new one", name=name, key=new_key))
+        if new_key in ("outputs", "objects"):
+            if isinstance(value, str):
+                value = OLD_VALUES.get(value, value)
+            elif isinstance(value, list):
+                value = [OLD_VALUES.get(item, item) if isinstance(item, str) else item for item in value]
+        result[new_key] = value
+    return result
+
+
+def _selection(value: object, name: str) -> dict[str, object]:
+    """Validate a selection from the configuration."""
+    data = _current_names(_mapping(value, name), name)
+    _check_keys(data, set(), {"text", "objects", "expected", "threshold"}, name)
+    result: dict[str, object] = {}
+    if "text" in data:
+        result["text"] = _string(data, "text")
+    if "objects" in data:
+        objects = data["objects"]
+        if objects in ("all", "largest") or (
+            isinstance(objects, int) and not isinstance(objects, bool) and objects >= 1
+        ):
             result["objects"] = objects
         else:
-            raise ConfigError(f"{name}.objetos debe ser todos, mayor o un numero desde 1")
-    if "esperados" in data:
+            raise ConfigError(tr("{name}.objects must be all, largest or a number from 1", name=name))
+    if "expected" in data:
         result["expected"] = (
-            None if data["esperados"] is None else _integer(data, "esperados", allow_zero=False)
+            None if data["expected"] is None else _integer(data, "expected", allow_zero=False)
         )
-    if "umbral" in data:
-        threshold = _number(data, "umbral", allow_zero=False)
+    if "threshold" in data:
+        threshold = _number(data, "threshold", allow_zero=False)
         if threshold >= 1:
-            raise ConfigError(f"{name}.umbral debe ser menor que 1")
+            raise ConfigError(tr("{name}.threshold must be less than 1", name=name))
         result["threshold"] = threshold
     return result
 
 
 def _text_list(value: object, name: str) -> tuple[str, ...]:
     if not isinstance(value, list) or not all(isinstance(item, str) and item for item in value):
-        raise ConfigError(f"{name} debe ser una lista de textos")
+        raise ConfigError(tr("{name} must be a list of texts", name=name))
     return tuple(value)
 
 
@@ -263,89 +297,103 @@ def _find_python(sammie_root: Path) -> Path:
         python = sammie_root / folder / "bin" / "python"
         if python.is_file() and os.access(python, os.X_OK):
             return python
-    raise ConfigError(f"No hay un interprete ejecutable en {sammie_root}/.venv/bin/python")
+    raise ConfigError(tr("There is no executable interpreter in {folder}/.venv/bin/python", folder=sammie_root))
 
 
 def load_config(config_path: Path, model_override: str | None = None) -> QueueConfig:
+    set_language("en")
     try:
         path = config_path.expanduser().resolve(strict=True)
         config_text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeError) as exc:
-        raise ConfigError(f"No se puede leer la configuracion {config_path}: {exc}") from exc
+        raise ConfigError(tr("The configuration {path} cannot be read: {error}", path=config_path, error=exc)) from exc
     try:
         loaded = yaml.safe_load(config_text)
     except yaml.YAMLError as exc:
-        raise ConfigError(f"YAML invalido en {path}: {exc}") from exc
-    data = _mapping(loaded, "configuracion")
+        raise ConfigError(tr("Invalid YAML in {path}: {error}", path=path, error=exc)) from exc
+    data = _mapping(loaded, "configuration")
+    old_names = any(key in data for key in OLD_KEYS)
+    language = data.get("language", "es" if old_names else "en")
+    if language not in LANGUAGES:
+        raise ConfigError(tr("language must be one of: {names}", names=", ".join(LANGUAGES)))
+    set_language(str(language))
     if "servidor_samosa" in data:
         raise ConfigError(
-            "La configuracion es de la version con Samosa. Ahora la cola usa Sammie directamente: "
-            "parta de config.example.yaml, con ruta_sammie en lugar de servidor_samosa y "
-            "ajustes.matany_model en lugar de modelo_matting"
+            tr(
+                "The configuration is from the Samosa version. The queue now uses Sammie directly: "
+                "start from config.example.yaml, with sammie_path instead of servidor_samosa and "
+                "settings.matany_model instead of modelo_matting",
+            )
         )
+    data = _current_names(data, "configuration")
     _check_keys(
         data,
-        {"directorio_base", "directorio_salida_base", "ruta_sammie", "seleccion", "ajustes"},
-        {"salidas", "excepciones", "excluir", "reintentos_trabajo", "tiempo_sin_progreso",
-         "archivo_estado", "archivo_log"},
-        "configuracion",
+        {"input_dir", "output_dir", "sammie_path", "selection", "settings"},
+        {"language", "outputs", "exceptions", "exclude", "job_retries", "stall_timeout",
+         "state_file", "log_file"},
+        "configuration",
     )
     data = {
-        "salidas": ["juntos"], "excepciones": [], "excluir": [], "reintentos_trabajo": 1, "tiempo_sin_progreso": 1800,
-        "archivo_estado": "estado_cola.json", "archivo_log": "cola_sammie.log", **data,
+        "outputs": ["combined"], "exceptions": [], "exclude": [], "job_retries": 1, "stall_timeout": 1800,
+        "state_file": "estado_cola.json" if old_names else "queue_state.json",
+        "log_file": "cola_sammie.log" if old_names else "sammie_queue.log",
+        **data,
     }
 
-    base_dir = _absolute_path(data, "directorio_base")
-    output_base = _absolute_path(data, "directorio_salida_base")
+    base_dir = _absolute_path(data, "input_dir")
+    output_base = _absolute_path(data, "output_dir")
     if not base_dir.is_dir():
-        raise ConfigError(f"directorio_base no existe o no es directorio: {base_dir}")
+        raise ConfigError(tr("input_dir does not exist or is not a folder: {path}", path=base_dir))
     if _paths_overlap(base_dir, output_base):
-        raise ConfigError("directorio_base y directorio_salida_base no pueden solaparse")
+        raise ConfigError(tr("input_dir and output_dir cannot overlap"))
 
-    sammie_root = _absolute_path(data, "ruta_sammie")
+    sammie_root = _absolute_path(data, "sammie_path")
     if not (sammie_root / "sammie" / "headless.py").is_file():
-        raise ConfigError(f"ruta_sammie no contiene un Sammie-Roto-2 con sammie/headless.py: {sammie_root}")
-
-    if model_override is not None and model_override not in MODELOS_MATTING:
-        raise ConfigError(f"modelo de matting no admitido: {model_override}")
-    if not isinstance(data["excepciones"], list):
-        raise ConfigError("excepciones debe ser una lista")
-    overrides = []
-    for index, value in enumerate(data["excepciones"], start=1):
-        name = f"excepciones[{index}]"
-        item = _mapping(value, name)
-        _check_keys(item, {"patron"}, {"seleccion", "ajustes"}, name)
-        overrides.append(ClipOverride(
-            _string(item, "patron"),
-            _selection(item.get("seleccion", {}), f"{name}.seleccion"),
-            _mapping(item.get("ajustes", {}), f"{name}.ajustes"),
+        raise ConfigError(tr(
+            "sammie_path does not contain a Sammie-Roto-2 with sammie/headless.py: {path}",
+            path=sammie_root,
         ))
-    selection = _selection(data["seleccion"], "seleccion")
-    if "text" not in selection:
-        raise ConfigError("seleccion.texto es obligatorio")
 
-    outputs = _text_list(data["salidas"], "salidas")
-    if not outputs or set(outputs) - set(SALIDAS):
-        raise ConfigError(f"salidas debe tener una o mas de: {', '.join(SALIDAS)}")
+    if model_override is not None and model_override not in MATTING_MODELS:
+        raise ConfigError(tr("matting model not allowed: {model}", model=model_override))
+    if not isinstance(data["exceptions"], list):
+        raise ConfigError(tr("exceptions must be a list"))
+    overrides = []
+    for index, value in enumerate(data["exceptions"], start=1):
+        name = f"exceptions[{index}]"
+        item = _current_names(_mapping(value, name), name)
+        _check_keys(item, {"pattern"}, {"selection", "settings"}, name)
+        overrides.append(ClipOverride(
+            _string(item, "pattern"),
+            _selection(item.get("selection", {}), f"{name}.selection"),
+            _mapping(item.get("settings", {}), f"{name}.settings"),
+        ))
+    selection = _selection(data["selection"], "selection")
+    if "text" not in selection:
+        raise ConfigError(tr("selection.text is required"))
+
+    outputs = _text_list(data["outputs"], "outputs")
+    if not outputs or set(outputs) - set(OUTPUTS):
+        raise ConfigError(tr("outputs must have one or more of: {names}", names=", ".join(OUTPUTS)))
 
     config_dir = path.parent
-    state_file = _config_relative_path(data, "archivo_estado", config_dir)
-    log_file = _config_relative_path(data, "archivo_log", config_dir)
+    state_file = _config_relative_path(data, "state_file", config_dir)
+    log_file = _config_relative_path(data, "log_file", config_dir)
     if state_file == log_file:
-        raise ConfigError("archivo_estado y archivo_log deben ser distintos")
+        raise ConfigError(tr("state_file and log_file must be different"))
     return QueueConfig(
         base_dir=base_dir,
         output_base=output_base,
         sammie_root=sammie_root,
         python=_find_python(sammie_root),
         selection=selection,
-        settings=_mapping(data["ajustes"], "ajustes"),
+        settings=_mapping(data["settings"], "settings"),
         overrides=tuple(overrides),
-        exclude=_text_list(data["excluir"], "excluir"),
-        outputs=tuple(output for name, output in SALIDAS.items() if name in outputs),
+        exclude=_text_list(data["exclude"], "exclude"),
+        outputs=tuple(name for name in OUTPUTS if name in outputs),
         model_override=model_override,
-        job_retries=_integer(data, "reintentos_trabajo", allow_zero=True),
-        stall_timeout=_number(data, "tiempo_sin_progreso", allow_zero=False),
+        job_retries=_integer(data, "job_retries", allow_zero=True),
+        stall_timeout=_number(data, "stall_timeout", allow_zero=False),
         state_file=state_file,
         log_file=log_file,
     )
@@ -371,9 +419,9 @@ def configure_logging(path: Path) -> logging.Logger:
 def _clip_options(
     config: QueueConfig, identifier: str, is_project: bool
 ) -> tuple[dict[str, object], dict[str, object]]:
-    """Seleccion y ajustes de un plano. La ultima excepcion que coincide gana."""
+    """Selection and settings of a clip. The last matching exception wins."""
     selection = dict(config.selection)
-    # Un proyecto ya trae los ajustes con los que se preparo
+    # A project already has the settings it was prepared with
     settings = {} if is_project else dict(config.settings)
     for override in config.overrides:
         if fnmatch.fnmatchcase(identifier, override.pattern):
@@ -387,7 +435,7 @@ def _clip_options(
 def discover_projects(config: QueueConfig) -> list[Project]:
     candidates: dict[str, Path] = {}
     for candidate in config.base_dir.rglob("*"):
-        if candidate.suffix.lower() not in EXTENSIONES_VIDEO | {EXTENSION_PROYECTO}:
+        if candidate.suffix.lower() not in VIDEO_EXTENSIONS | {PROJECT_EXTENSION}:
             continue
         identifier = candidate.relative_to(config.base_dir).as_posix()
         if candidate.name.startswith(".") or any(
@@ -395,26 +443,28 @@ def discover_projects(config: QueueConfig) -> list[Project]:
         ):
             continue
         if candidate.is_symlink():
-            raise QueueError(f"No se admiten entradas symlink: {candidate}")
+            raise QueueError(tr("Symlink inputs are not allowed: {path}", path=candidate))
         if candidate.is_file():
             candidates[identifier] = candidate
 
-    # El proyecto guardado de un video es su seleccion hecha a mano, asi que lo sustituye
+    # The saved project of a video is its selection made by hand, so it replaces the video
     saved = {Path(name).with_suffix("") for name, path in candidates.items()
-             if path.suffix.lower() == EXTENSION_PROYECTO}
+             if path.suffix.lower() == PROJECT_EXTENSION}
     projects = []
     outputs: dict[Path, str] = {}
     for identifier, candidate in sorted(candidates.items()):
         relative_output = Path(identifier).with_suffix("")
-        is_project = candidate.suffix.lower() == EXTENSION_PROYECTO
+        is_project = candidate.suffix.lower() == PROJECT_EXTENSION
         if not is_project and relative_output in saved:
             continue
         if relative_output.parts[0] in {PREVIEW_DIR_NAME, STAGING_DIR_NAME}:
-            raise QueueError(f"Nombre reservado para la cola, renombre la entrada: {identifier}")
+            raise QueueError(tr("Name reserved for the queue, rename the input: {clip}", clip=identifier))
         if relative_output in outputs:
             raise QueueError(
-                f"Dos entradas producirian la misma salida {config.output_base / relative_output}: "
-                f"{outputs[relative_output]}, {identifier}"
+                tr(
+                    "Two inputs would produce the same output {path}: {first}, {second}",
+                    path=config.output_base / relative_output, first=outputs[relative_output], second=identifier,
+                )
             )
         outputs[relative_output] = identifier
         selection, settings = _clip_options(config, identifier, is_project)
@@ -426,8 +476,11 @@ def discover_projects(config: QueueConfig) -> list[Project]:
         for parent in relative_output.parents:
             if parent in outputs:
                 raise QueueError(
-                    f"La salida de {identifier} quedaria dentro de la de {outputs[parent]}; "
-                    "renombre la carpeta o el video"
+                    tr(
+                        "The output of {clip} would be inside the output of {parent}; rename the folder or the"
+                        " video",
+                        clip=identifier, parent=outputs[parent],
+                    )
                 )
     return projects
 
@@ -437,7 +490,7 @@ def hash_file(path: Path, stop_event: threading.Event | None = None) -> str:
     with path.open("rb") as handle:
         for block in iter(lambda: handle.read(1024 * 1024), b""):
             if stop_event is not None and stop_event.is_set():
-                raise InterruptedRun(f"Interrumpido calculando SHA-256 de {path}")
+                raise InterruptedRun(tr("Interrupted while calculating the SHA-256 of {path}", path=path))
             digest.update(block)
     return digest.hexdigest()
 
@@ -481,21 +534,26 @@ class StateStore:
             try:
                 loaded = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError) as exc:
-                raise QueueError(f"No se puede leer el estado {path}: {exc}") from exc
-            loaded_map = _mapping(loaded, "archivo_estado")
+                raise QueueError(tr("The state {path} cannot be read: {error}", path=path, error=exc)) from exc
+            loaded_map = _mapping(loaded, "state_file")
             loaded_version = loaded_map.get("schema_version")
             if loaded_version != STATE_SCHEMA_VERSION:
                 if loaded_version in (1, 2):
                     raise QueueError(
-                        f"El estado v{loaded_version} {path} es de la version con Samosa; "
-                        "mueva ese archivo a otro sitio y vuelva a ejecutar"
+                        tr(
+                            "The v{version} state {path} is from the Samosa version; move that file somewhere else"
+                            " and run again",
+                            version=loaded_version, path=path,
+                        )
                     )
                 raise QueueError(
-                    f"Version de estado {loaded_version!r} no admitida en {path}; "
-                    f"se requiere {STATE_SCHEMA_VERSION}"
+                    tr(
+                        "State version {version!r} is not supported in {path}; {required} is required",
+                        version=loaded_version, path=path, required=STATE_SCHEMA_VERSION,
+                    )
                 )
             if not isinstance(loaded_map.get("projects"), dict):
-                raise QueueError(f"projects invalido en {path}")
+                raise QueueError(tr("Invalid projects in {path}", path=path))
             self.data = loaded_map
         queue = self.data.get("queue")
         if not isinstance(queue, dict):
@@ -521,12 +579,12 @@ class StateStore:
                         6,
                     )
                 record["status"] = "interrupted"
-                record["error"] = "Ejecucion anterior interrumpida antes de completar"
+                record["error"] = tr("The previous run was interrupted before it finished")
                 record["finished_at"] = recovery_time
                 changed = True
         if queue.get("terminal_state") == "running":
             queue["terminal_state"] = "interrupted"
-            queue["terminal_message"] = "Ejecucion anterior interrumpida antes de completar"
+            queue["terminal_message"] = tr("The previous run was interrupted before it finished")
             queue["finished_at"] = recovery_time
             changed = True
         if changed:
@@ -536,7 +594,7 @@ class StateStore:
     def projects(self) -> dict[str, object]:
         projects = self.data["projects"]
         if not isinstance(projects, dict):
-            raise QueueError("Estado interno projects invalido")
+            raise QueueError(tr("Invalid internal projects state"))
         return projects
 
     def save(self) -> None:
@@ -555,7 +613,7 @@ class StateStore:
     def begin_queue(self) -> None:
         queue = self.data["queue"]
         if not isinstance(queue, dict):
-            raise QueueError("Estado interno queue invalido")
+            raise QueueError(tr("Invalid internal queue state"))
         now = _now()
         if queue.get("terminal_state") == "complete" or not isinstance(queue.get("started_at"), str):
             queue["started_at"] = now
@@ -571,7 +629,7 @@ class StateStore:
     def finish_queue(self, terminal_state: str, message: str | None) -> dict[str, object]:
         queue = self.data["queue"]
         if not isinstance(queue, dict):
-            raise QueueError("Estado interno queue invalido")
+            raise QueueError(tr("Invalid internal queue state"))
         finished_at = _now()
         queue["finished_at"] = finished_at
         queue["terminal_state"] = terminal_state
@@ -628,12 +686,12 @@ class StateStore:
     def update(self, project: Project, **values: object) -> dict[str, object]:
         record = self.projects.get(project.identifier)
         if not isinstance(record, dict):
-            raise QueueError(f"Proyecto ausente del estado: {project.identifier}")
+            raise QueueError(tr("Project missing from the state: {clip}", clip=project.identifier))
         if values.get("finished_at") is not None and record.get("status") == "running":
             finished_at = values["finished_at"]
             queue = self.data["queue"]
             if not isinstance(queue, dict):
-                raise QueueError("Estado interno queue invalido")
+                raise QueueError(tr("Invalid internal queue state"))
             previous = record.get("processing_seconds_this_run", 0.0)
             previous = previous if record.get("last_run_id") == queue.get("run_id") else 0.0
             record["processing_seconds_this_run"] = round(
@@ -643,7 +701,7 @@ class StateStore:
         if values.get("status") == "completed" and isinstance(values.get("frame_count"), int):
             queue = self.data["queue"]
             if not isinstance(queue, dict):
-                raise QueueError("Estado interno queue invalido")
+                raise QueueError(tr("Invalid internal queue state"))
             run_id = queue.get("run_id")
             if record.get("historical_counted_run_id") != run_id:
                 historical = queue.get("historical_frames_processed", 0)
@@ -660,10 +718,10 @@ class StateStore:
     def mark_running(self, project: Project) -> int:
         record = self.projects[project.identifier]
         if not isinstance(record, dict):
-            raise QueueError(f"Registro invalido: {project.identifier}")
+            raise QueueError(tr("Invalid record: {clip}", clip=project.identifier))
         attempts_value = record.get("attempts", 0)
         if isinstance(attempts_value, bool) or not isinstance(attempts_value, int) or attempts_value < 0:
-            raise QueueError(f"Numero de intentos invalido: {project.identifier}")
+            raise QueueError(tr("Invalid number of attempts: {clip}", clip=project.identifier))
         attempts = attempts_value + 1
         run_id = self.data["queue"].get("run_id")
         run_values = {
@@ -702,17 +760,17 @@ class ProcessLock:
         try:
             fd = os.open(self.path, flags, 0o600)
         except OSError as exc:
-            raise QueueError(f"No se puede abrir el lock de cola {self.path}: {exc}") from exc
+            raise QueueError(tr("The queue lock {path} cannot be opened: {error}", path=self.path, error=exc)) from exc
         try:
             metadata = os.fstat(fd)
             if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
-                raise QueueError(f"El lock debe ser un archivo regular sin hardlinks: {self.path}")
+                raise QueueError(tr("The lock must be a regular file without hardlinks: {path}", path=self.path))
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             holder = os.pread(fd, 512, 0).decode("utf-8", errors="replace").strip()
             os.close(fd)
             raise QueueError(
-                f"Otra instancia posee el lock {self.path}"
+                tr("Another instance holds the lock {path}", path=self.path)
                 + (f" ({holder})" if holder else "")
             ) from exc
         except Exception:
@@ -727,7 +785,7 @@ class ProcessLock:
         except OSError as exc:
             fcntl.flock(fd, fcntl.LOCK_UN)
             os.close(fd)
-            raise QueueError(f"No se puede escribir el lock de cola {self.path}: {exc}") from exc
+            raise QueueError(tr("The queue lock {path} cannot be written: {error}", path=self.path, error=exc)) from exc
         self.fd = fd
 
     def release(self) -> None:
@@ -739,7 +797,7 @@ class ProcessLock:
 
 
 class SammieRunner:
-    """Ejecuta un trabajo de sammie/headless.py en su propio proceso."""
+    """Runs a sammie/headless.py job in its own process."""
 
     def __init__(self, config: QueueConfig, logger: logging.Logger):
         self.config = config
@@ -749,10 +807,10 @@ class SammieRunner:
         )
 
     def _command(self, *options: str) -> list[str]:
-        return [str(self.config.python), "-m", MODULO_SAMMIE, "-", *options]
+        return [str(self.config.python), "-m", SAMMIE_MODULE, "-", *options]
 
     def check(self, job: dict[str, object]) -> str | None:
-        """Comprueba un trabajo sin ejecutarlo. Devuelve el motivo si no es valido."""
+        """Check a job without running it. Returns the reason if it is not valid."""
         try:
             done = subprocess.run(
                 self._command("--check"), cwd=self.config.sammie_root, text=True,
@@ -761,11 +819,14 @@ class SammieRunner:
             )
             result = json.loads(done.stdout.splitlines()[-1])
         except (OSError, subprocess.TimeoutExpired, ValueError, IndexError) as exc:
-            raise QueueError(f"Sammie no se puede ejecutar en {self.config.sammie_root}: {exc}") from exc
+            raise QueueError(tr(
+                "Sammie cannot be run in {path}: {error}",
+                path=self.config.sammie_root, error=exc,
+            )) from exc
         return None if result.get("status") == "complete" else str(result.get("reason"))
 
     def run(self, job: dict[str, object], stop_event: threading.Event) -> dict[str, object]:
-        """Ejecuta el trabajo y devuelve su resultado, sea cual sea su status."""
+        """Run the job and return its result, whatever its status."""
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         with self.log_path.open("ab", buffering=0) as log:
             log.write(f"\n===== {_now()} {job['input']}\n".encode("utf-8"))
@@ -776,7 +837,7 @@ class SammieRunner:
                     start_new_session=True,
                 )
             except OSError as exc:
-                raise QueueError(f"No se pudo iniciar Sammie: {exc}") from exc
+                raise QueueError(tr("Sammie could not be started: {error}", error=exc)) from exc
             try:
                 return self._follow(process, job, stop_event)
             finally:
@@ -802,34 +863,40 @@ class SammieRunner:
 
         threading.Thread(target=read, name="sammie-output", daemon=True).start()
         try:
-            # La entrada queda abierta: si la cola muere, se cierra y Sammie cancela el trabajo
+            # The input stays open: if the queue dies, it closes and Sammie cancels the job
             process.stdin.write((json.dumps(job) + "\n").encode("utf-8"))
             process.stdin.flush()
         except OSError as exc:
-            raise QueueError(f"Sammie termino antes de recibir el trabajo: {exc}") from exc
+            raise QueueError(tr("Sammie ended before receiving the job: {error}", error=exc)) from exc
 
         last_message = time.monotonic()
         last_logged: tuple[object, int] | None = None
         while True:
             if stop_event.is_set():
-                raise InterruptedRun(f"Interrumpido procesando {job['input']}")
+                raise InterruptedRun(tr("Interrupted while processing {path}", path=job["input"]))
             try:
                 line = lines.get(timeout=0.2)
             except queues.Empty:
                 if time.monotonic() - last_message > self.config.stall_timeout:
                     raise QueueError(
-                        f"Sammie lleva {self.config.stall_timeout:g}s sin progreso; se detiene"
+                        tr(
+                            "Sammie has made no progress for {seconds:g}s; stopping it",
+                            seconds=self.config.stall_timeout,
+                        )
                     )
                 continue
             if line is None:
                 raise QueueError(
-                    f"Sammie termino sin resultado con codigo {process.wait()}; consulte {self.log_path}"
+                    tr(
+                        "Sammie ended without a result, with code {code}; see {path}",
+                        code=process.wait(), path=self.log_path,
+                    )
                 )
             last_message = time.monotonic()
             try:
                 message = json.loads(line)
             except ValueError as exc:
-                raise QueueError(f"Mensaje de Sammie no valido: {line[:200]!r}") from exc
+                raise QueueError(tr("Invalid message from Sammie: {line!r}", line=line[:200])) from exc
             if message.get("event") == "result":
                 return message
             stage, percent = message.get("stage"), message.get("percent")
@@ -839,13 +906,13 @@ class SammieRunner:
                 self.logger.info("%s %s%%", stage, percent)
 
     def _stop(self, process: subprocess.Popen[bytes]) -> None:
-        """Espera a que termine; si no lo hace, cancela y al final mata el grupo."""
+        """Wait for it to end; if it does not, cancel it and finally kill the group."""
         for wait, name in ((0.5, signal.SIGTERM), (CANCEL_TIMEOUT, signal.SIGKILL)):
             try:
                 process.wait(timeout=wait)
                 break
             except subprocess.TimeoutExpired:
-                self.logger.info("Deteniendo Sammie pid=%s con %s", process.pid, name.name)
+                self.logger.info(tr("Stopping Sammie pid=%s with %s"), process.pid, name.name)
                 try:
                     os.killpg(process.pid, name)
                 except ProcessLookupError:
@@ -853,7 +920,7 @@ class SammieRunner:
         try:
             process.wait(timeout=KILL_TIMEOUT)
         except subprocess.TimeoutExpired:
-            self.logger.critical("Sammie sigue vivo despues de SIGKILL pid=%s", process.pid)
+            self.logger.critical(tr("Sammie is still alive after SIGKILL pid=%s"), process.pid)
 
 
 def validate_sequence(
@@ -864,15 +931,15 @@ def validate_sequence(
     stop_event: threading.Event | None = None,
     extension: str = "png",
 ) -> SequenceReport:
-    """Lee todos los frames de una secuencia y comprueba que este completa y sea un matte."""
+    """Read every frame of a sequence and check that it is complete and a matte."""
     kind = extension.upper()
     dtype = {"png": np.uint8, "exr": np.float32}[extension]
     if expected_frames < 1:
-        raise QueueError("expected_frames debe ser mayor que cero")
+        raise QueueError(tr("expected_frames must be more than zero"))
     if expected_width < 1 or expected_height < 1:
-        raise QueueError("Las dimensiones esperadas deben ser mayores que cero")
+        raise QueueError(tr("The expected dimensions must be more than zero"))
     if folder.is_symlink() or not folder.is_dir():
-        raise QueueError(f"La salida {kind} no es un directorio regular: {folder}")
+        raise QueueError(tr("The {kind} output is not a regular folder: {path}", kind=kind, path=folder))
     pattern = re.compile(rf"^.+\.(\d{{4,}})\.{extension}$", re.IGNORECASE)
     numbered: dict[int, Path] = {}
     total_bytes = 0
@@ -880,59 +947,68 @@ def validate_sequence(
     files = []
     for path in sorted(folder.iterdir()):
         if stop_event is not None and stop_event.is_set():
-            raise InterruptedRun(f"Interrumpido validando {folder}")
+            raise InterruptedRun(tr("Interrupted while validating {path}", path=folder))
         if path.is_symlink() or not path.is_file():
-            raise QueueError(f"Elemento no regular en salida: {path}")
+            raise QueueError(tr("Irregular item in the output: {path}", path=path))
         if path.suffix.lower() != f".{extension}":
-            raise QueueError(f"Archivo inesperado en salida {kind}: {path}")
+            raise QueueError(tr("Unexpected file in the {kind} output: {path}", kind=kind, path=path))
         files.append(path)
     for path in files:
         if stop_event is not None and stop_event.is_set():
-            raise InterruptedRun(f"Interrumpido validando {folder}")
+            raise InterruptedRun(tr("Interrupted while validating {path}", path=folder))
         match = pattern.match(path.name)
         if match is None:
-            raise QueueError(f"Nombre {kind} no secuencial: {path.name}")
+            raise QueueError(tr("{kind} name without a frame number: {name}", kind=kind, name=path.name))
         frame = int(match.group(1))
         if frame in numbered:
-            raise QueueError(f"Frame {kind} duplicado: {frame}")
+            raise QueueError(tr("Duplicate {kind} frame: {frame}", kind=kind, frame=frame))
         size = path.stat().st_size
         if size <= 0:
-            raise QueueError(f"{kind} vacio: {path}")
+            raise QueueError(tr("Empty {kind}: {path}", kind=kind, path=path))
         image = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
         if image is None:
-            raise QueueError(f"{kind} ilegible: {path}")
+            raise QueueError(tr("Unreadable {kind}: {path}", kind=kind, path=path))
         if image.dtype != dtype:
-            raise QueueError(f"{kind} debe ser {np.dtype(dtype)}: {path}")
+            raise QueueError(tr("{kind} must be {dtype}: {path}", kind=kind, dtype=np.dtype(dtype), path=path))
         if image.ndim != 3 or image.shape[2] != 3:
-            raise QueueError(f"{kind} debe contener exactamente tres canales RGB sin alfa: {path}")
+            raise QueueError(tr(
+                "{kind} must have exactly three RGB channels and no alpha: {path}",
+                kind=kind, path=path,
+            ))
         height, width = image.shape[:2]
         if width <= 0 or height <= 0:
-            raise QueueError(f"{kind} sin imagen util: {path}")
+            raise QueueError(tr("{kind} without a usable image: {path}", kind=kind, path=path))
         if not (
             np.array_equal(image[:, :, 0], image[:, :, 1])
             and np.array_equal(image[:, :, 1], image[:, :, 2])
         ):
-            raise QueueError(f"{kind} no es un matte RGB en escala de grises: {path}")
+            raise QueueError(tr("{kind} is not a grayscale RGB matte: {path}", kind=kind, path=path))
         if extension == "exr" and not (image.min() >= 0 and image.max() <= 1):
-            raise QueueError(f"EXR con valores fuera de 0 a 1: {path}")
+            raise QueueError(tr("EXR with values outside 0 to 1: {path}", path=path))
         if dimensions is None:
             dimensions = (width, height)
         elif dimensions != (width, height):
-            raise QueueError(f"Dimensiones {kind} inconsistentes: {path}")
+            raise QueueError(tr("Inconsistent {kind} dimensions: {path}", kind=kind, path=path))
         numbered[frame] = path
         total_bytes += size
     if not numbered or dimensions is None or total_bytes <= 0:
-        raise QueueError(f"La secuencia {kind} no contiene datos")
+        raise QueueError(tr("The {kind} sequence has no data", kind=kind))
     expected_numbers = list(range(expected_frames))
     actual_numbers = sorted(numbered)
     if actual_numbers != expected_numbers:
         raise QueueError(
-            f"Secuencia {kind} incompleta: esperados 0..{expected_frames - 1}, encontrados {actual_numbers}"
+            tr(
+                "Incomplete {kind} sequence: expected 0..{last}, found {found}",
+                kind=kind, last=expected_frames - 1, found=actual_numbers,
+            )
         )
     if dimensions != (expected_width, expected_height):
         raise QueueError(
-            f"Dimensiones {kind} {dimensions[0]}x{dimensions[1]} distintas de las esperadas "
-            f"{expected_width}x{expected_height}"
+            tr(
+                "{kind} dimensions {width}x{height} are not the expected "
+                "{expected_width}x{expected_height}",
+                kind=kind, width=dimensions[0], height=dimensions[1], expected_width=expected_width, expected_height=expected_height,
+            )
         )
     return SequenceReport(expected_frames, total_bytes, dimensions[0], dimensions[1])
 
@@ -945,13 +1021,16 @@ def validate_outputs(
     expected_height: int,
     stop_event: threading.Event | None = None,
 ) -> SequenceReport:
-    """Valida las carpetas de un plano, una por salida, y que no haya nada mas."""
+    """Validate a clip's folders, one per output, and that there is nothing else."""
     if folder.is_symlink() or not folder.is_dir():
-        raise QueueError(f"La salida no es un directorio regular: {folder}")
-    found = {path.name for path in folder.iterdir()} - {"reporte.txt"}
+        raise QueueError(tr("The output is not a regular folder: {path}", path=folder))
+    found = {path.name for path in folder.iterdir()} - {REPORT_NAME, OLD_REPORT_NAME}
     if not outputs or found != set(outputs):
         raise QueueError(
-            f"Carpetas de salida inesperadas en {folder}: esperadas {sorted(outputs)}, encontradas {sorted(found)}"
+            tr(
+                "Unexpected output folders in {path}: expected {expected}, found {found}",
+                path=folder, expected=sorted(outputs), found=sorted(found),
+            )
         )
     total_bytes = sum(
         validate_sequence(
@@ -974,14 +1053,16 @@ def validate_completed_output(
     report = validate_outputs(
         folder, outputs, expected_frames, expected_width, expected_height, stop_event
     )
-    report_path = folder / "reporte.txt"
+    report_path = folder / REPORT_NAME
+    if not report_path.exists():
+        report_path = folder / OLD_REPORT_NAME
     if report_path.is_symlink() or not report_path.is_file() or report_path.stat().st_size <= 0:
-        raise QueueError(f"Falta un reporte.txt regular y no vacio en {folder}")
+        raise QueueError(tr("A regular, non-empty report.txt is missing in {path}", path=folder))
     return report
 
 
 def expected_output_folders(project: Project, objects: object) -> list[str]:
-    """Carpetas que Sammie debe crear para los objetos de un plano."""
+    """Folders that Sammie must create for the objects of a clip."""
     ids = [item["id"] for item in objects] if isinstance(objects, list) else []
     folders = []
     for output in project.outputs:
@@ -992,7 +1073,7 @@ def expected_output_folders(project: Project, objects: object) -> list[str]:
 def _fsync_tree(root: Path, stop_event: threading.Event | None = None) -> None:
     for path in root.rglob("*"):
         if stop_event is not None and stop_event.is_set():
-            raise InterruptedRun(f"Interrumpido sincronizando {root}")
+            raise InterruptedRun(tr("Interrupted while syncing {path}", path=root))
         if path.is_symlink():
             continue
         if path.is_dir():
@@ -1020,35 +1101,41 @@ def promote_output(
     stop_event: threading.Event | None = None,
 ) -> None:
     if destination.exists():
-        raise QueueError(f"La salida final ya existe y no se sobrescribira: {destination}")
+        raise QueueError(tr(
+            "The final output already exists and will not be overwritten: {path}",
+            path=destination,
+        ))
     destination.parent.mkdir(parents=True, exist_ok=True)
     _fsync_tree(source, stop_event)
     _fsync_directory(source)
     if stop_event is not None and stop_event.is_set():
-        raise InterruptedRun(f"Interrumpido antes de promover {source}")
+        raise InterruptedRun(tr("Interrupted before promoting {path}", path=source))
     try:
         os.replace(source, destination)
         _fsync_directory(destination.parent)
         return
     except OSError as exc:
         if exc.errno != errno.EXDEV:
-            raise QueueError(f"No se pudo promover {source} a {destination}: {exc}") from exc
+            raise QueueError(tr(
+                "{source} could not be promoted to {destination}: {error}",
+                source=source, destination=destination, error=exc,
+            )) from exc
     partial = destination.parent / f".{destination.name}.partial-{uuid.uuid4().hex}"
     try:
         partial.mkdir()
         for source_file in sorted(source.rglob("*")):
             if stop_event is not None and stop_event.is_set():
-                raise InterruptedRun(f"Interrumpido copiando {source}")
+                raise InterruptedRun(tr("Interrupted while copying {path}", path=source))
             destination_file = partial / source_file.relative_to(source)
             if source_file.is_dir() and not source_file.is_symlink():
                 destination_file.mkdir()
                 continue
             if source_file.is_symlink() or not source_file.is_file():
-                raise QueueError(f"Elemento no regular durante promocion: {source_file}")
+                raise QueueError(tr("Irregular item during promotion: {path}", path=source_file))
             with source_file.open("rb") as input_handle, destination_file.open("xb") as output_handle:
                 while True:
                     if stop_event is not None and stop_event.is_set():
-                        raise InterruptedRun(f"Interrumpido copiando {source_file}")
+                        raise InterruptedRun(tr("Interrupted while copying {path}", path=source_file))
                     block = input_handle.read(1024 * 1024)
                     if not block:
                         break
@@ -1070,7 +1157,10 @@ def promote_output(
             shutil.rmtree(partial)
         if isinstance(exc, InterruptedRun):
             raise
-        raise QueueError(f"Fallo la promocion cross-filesystem a {destination}: {exc}") from exc
+        raise QueueError(tr(
+            "Promotion to another filesystem failed, {destination}: {error}",
+            destination=destination, error=exc,
+        )) from exc
 
 
 def _objects_text(objects: object) -> str:
@@ -1081,8 +1171,8 @@ def _objects_text(objects: object) -> str:
         if "label" in item:
             names.append(f"{item['label']} ({item['score']:.0%})")
         else:
-            names.append(f"objeto {item['id']}")
-    return ", ".join(names) or "ninguno"
+            names.append(tr("object {id}", id=item["id"]))
+    return ", ".join(names) or tr("none")
 
 
 def write_report(
@@ -1092,41 +1182,43 @@ def write_report(
     result: dict[str, object],
     report: SequenceReport,
 ) -> None:
-    source = "puntos guardados" if result.get("source") == "points" else f"texto: {project.selection.get('text')}"
     settings = result.get("settings")
     settings_text = ", ".join(f"{key}={value}" for key, value in sorted(settings.items())) if isinstance(settings, dict) else "n/a"
-    text = (
-        "Reporte de cola Sammie\n"
-        f"Entrada: {project.path}\n"
-        f"SHA-256 entrada: {project_hash}\n"
-        f"Seleccion por {source}\n"
-        f"Objetos en el frame {result.get('selected_frame', 'n/a')}: {_objects_text(result.get('objects'))}\n"
-        f"Ajustes: {settings_text}\n"
-        f"Avisos: {'; '.join(result.get('warnings') or []) or 'ninguno'}\n"
-        f"Tipo de salida: {TIPO_SALIDA}\n"
-        f"Salidas: {', '.join(result.get('outputs') or [])}\n"
-        f"Frames: {report.frame_count}\n"
-        f"Dimensiones: {report.width}x{report.height}\n"
-        f"Tamano total bytes: {report.total_bytes}\n"
-        f"Finalizado UTC: {_now()}\n"
-    )
-    _atomic_write(folder / "reporte.txt", text.encode("utf-8"))
+    lines = [
+        tr("Sammie queue report"),
+        tr("Input: {path}", path=project.path),
+        tr("Input SHA-256: {hash}", hash=project_hash),
+        tr("Selected by saved points") if result.get("source") == "points"
+        else tr("Selected by text: {text}", text=project.selection.get("text")),
+        tr("Objects in frame {frame}: {objects}",
+           frame=result.get("selected_frame", "n/a"), objects=_objects_text(result.get("objects"))),
+        tr("Settings: {settings}", settings=settings_text),
+        tr("Warnings: {warnings}", warnings="; ".join(result.get("warnings") or []) or tr("none")),
+        tr("Output type: {type}", type=OUTPUT_TYPE),
+        tr("Outputs: {outputs}", outputs=", ".join(result.get("outputs") or [])),
+        tr("Frames: {count}", count=report.frame_count),
+        tr("Dimensions: {width}x{height}", width=report.width, height=report.height),
+        tr("Total size in bytes: {bytes}", bytes=report.total_bytes),
+        tr("Finished UTC: {time}", time=_now()),
+    ]
+    _atomic_write(folder / REPORT_NAME, ("\n".join(lines) + "\n").encode("utf-8"))
 
 
 def write_preview_page(folder: Path, entries: list[dict[str, object]]) -> Path:
-    """Pagina con la seleccion de cada plano; primero los que hay que mirar."""
+    """Page with the selection of every clip; first the ones to look at."""
     order = {"error": 0, "review": 1, "complete": 2}
-    labels = {"error": "Error", "review": "Revisar", "complete": "Correcto"}
+    labels = {"error": tr("Error"), "review": tr("Review"), "complete": tr("OK")}
     cards = []
     for entry in sorted(entries, key=lambda e: (order[str(e["status"])], not e.get("warnings"), str(e["identifier"]))):
         status = str(entry["status"])
         notes = [str(text) for text in [entry.get("reason"), *(entry.get("warnings") or [])] if text]
         image = entry.get("image")
-        label = "Con avisos" if status == "complete" and entry.get("warnings") else labels[status]
-        source = "Puntos guardados" if entry.get("source") == "points" else f"Texto: {entry.get('text')}"
+        label = tr("With warnings") if status == "complete" and entry.get("warnings") else labels[status]
+        source = tr("Saved points") if entry.get("source") == "points" else tr("Text: {text}", text=entry.get("text"))
         cards.append(
             f'<article class="{status}">'
-            + (f'<img src="{quote(str(image))}" alt="" loading="lazy">' if image else '<div class="empty">Sin imagen</div>')
+            + (f'<img src="{quote(str(image))}" alt="" loading="lazy">' if image
+               else f'<div class="empty">{tr("No image")}</div>')
             + f'<h2>{html.escape(str(entry["identifier"]))}</h2>'
             f'<p><b>{label}</b> · frame {html.escape(str(entry.get("selected_frame", "n/a")))} · '
             f'{html.escape(source)}</p><p>{html.escape(_objects_text(entry.get("objects")))}</p>'
@@ -1135,9 +1227,14 @@ def write_preview_page(folder: Path, entries: list[dict[str, object]]) -> Path:
         )
     pending = sum(entry["status"] != "complete" for entry in entries)
     warned = sum(entry["status"] == "complete" and bool(entry.get("warnings")) for entry in entries)
+    title = tr("Queue preview")
+    totals = tr(
+        "{clips} clips, {pending} to review or with errors, {warned} with warnings. Created {time}.",
+        clips=len(entries), pending=pending, warned=warned, time=_now(),
+    )
     page = f"""<!DOCTYPE html>
-<html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
-<title>Vista previa de la cola</title><style>
+<html lang="{tr("en")}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>{title}</title><style>
 body{{margin:0;padding:24px;background:#16181c;color:#e8e8e8;font:15px/1.45 system-ui,sans-serif}}
 main{{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:18px}}
 article{{background:#22252b;border-radius:8px;overflow:hidden;border-top:4px solid #3fa66b}}
@@ -1146,8 +1243,8 @@ img,.empty{{width:100%;aspect-ratio:16/9;object-fit:contain;background:#000;disp
 .empty{{display:grid;place-items:center;color:#999}}
 h1{{font-size:22px;margin:0 0 4px}}h2{{font-size:15px;margin:12px 14px 4px;overflow-wrap:anywhere}}
 article p{{margin:4px 14px}}article p:last-child{{margin-bottom:14px}}.note{{color:#f0c060}}
-</style></head><body><h1>Vista previa de la cola</h1>
-<p>{len(entries)} planos, {pending} por revisar o con error, {warned} con avisos. Generada {html.escape(_now())}.</p>
+</style></head><body><h1>{title}</h1>
+<p>{html.escape(totals)}</p>
 <main>{"".join(cards)}</main></body></html>
 """
     path = folder / "index.html"
@@ -1259,7 +1356,7 @@ def write_queue_reports(
         "frames_processed_historical_total": queue.get("historical_frames_processed", 0),
         "total_bytes": total_bytes,
         "average_fps": fps,
-        "output_type": TIPO_SALIDA,
+        "output_type": OUTPUT_TYPE,
         "outputs": config.outputs,
         "projects": projects,
     }
@@ -1268,23 +1365,31 @@ def write_queue_reports(
         (json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8"),
     )
     lines = [
-        "# Resumen de cola de render",
+        "# " + tr("Render queue summary"),
         "",
-        f"- Estado terminal: `{terminal_state}`",
-        f"- Inicio UTC: `{report['started_at']}`",
-        f"- Fin UTC: `{report['finished_at']}`",
-        f"- Tiempo total de pared: `{_duration_text(report['wall_clock_seconds'])}`",
-        f"- Tiempo acumulado de procesamiento: `{_duration_text(processing_seconds)}`",
-        f"- Proyectos: {len(records)} descubiertos, {completed} completados, {skipped} recuperados, {review} por revisar, {failed} fallidos, {interrupted} interrumpidos",
-        f"- Frames en esta ejecucion: {frames_processed_this_run} procesados, {frames_reused_this_run} reutilizados",
-        f"- Frames disponibles validados actualmente: {frames_available_current} de {frames_expected} esperados",
-        f"- Frames procesados historicamente: {report['frames_processed_historical_total']}",
-        f"- Bytes generados: {total_bytes}",
-        f"- FPS promedio: {fps:.6f}" if fps is not None else "- FPS promedio: n/a (sin frames procesados)",
+        "- " + tr("Final state: `{state}`", state=terminal_state),
+        "- " + tr("Start UTC: `{time}`", time=report["started_at"]),
+        "- " + tr("End UTC: `{time}`", time=report["finished_at"]),
+        "- " + tr("Total wall time: `{time}`", time=_duration_text(report["wall_clock_seconds"])),
+        "- " + tr("Accumulated processing time: `{time}`", time=_duration_text(processing_seconds)),
+        "- " + tr(
+            "Projects: {found} discovered, {completed} completed, {recovered} recovered, "
+            "{review} to review, {failed} failed, {interrupted} interrupted",
+            found=len(records), completed=completed, recovered=skipped,
+            review=review, failed=failed, interrupted=interrupted,
+        ),
+        "- " + tr("Frames in this run: {processed} processed, {reused} reused",
+                  processed=frames_processed_this_run, reused=frames_reused_this_run),
+        "- " + tr("Validated frames now available: {available} of {expected} expected",
+                  available=frames_available_current, expected=frames_expected),
+        "- " + tr("Frames processed in all runs: {count}", count=report["frames_processed_historical_total"]),
+        "- " + tr("Bytes produced: {count}", count=total_bytes),
+        "- " + (tr("Average FPS: {fps:.6f}", fps=fps) if fps is not None
+                else tr("Average FPS: n/a (no frames processed)")),
         "",
-        "## Proyectos",
+        "## " + tr("Projects"),
         "",
-        "| Proyecto | Estado | Procesados | Reutilizados | Disponibles | Bytes | Procesamiento | Avisos |",
+        tr("| Project | State | Processed | Reused | Available | Bytes | Processing | Warnings |"),
         "| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |",
     ]
     for project in projects:
@@ -1294,7 +1399,7 @@ def write_queue_reports(
             f"| `{project['identifier']}` | `{project['status']}` | {project['frames_processed_this_run']} | {project['frames_reused_this_run']} | {project['frames_available_current']} | {project['bytes']} | {_duration_text(project['processing_seconds'])} | {error} |"
         )
     if terminal_message:
-        lines.extend(["", f"**Mensaje terminal:** {terminal_message}"])
+        lines.extend(["", "**" + tr("Final message:") + f"** {terminal_message}"])
     _atomic_write(
         config.output_base / REPORT_MARKDOWN_NAME,
         ("\n".join(lines) + "\n").encode("utf-8"),
@@ -1326,7 +1431,7 @@ class BatchQueue:
 
     def _check_interrupted(self, activity: str) -> None:
         if self.stop_event.is_set():
-            raise InterruptedRun(f"Interrumpido durante {activity}")
+            raise InterruptedRun(tr("Interrupted during {activity}", activity=activity))
 
     def _write_reports_safely(self, terminal_state: str, message: str | None) -> None:
         try:
@@ -1339,7 +1444,7 @@ class BatchQueue:
             )
         except Exception:
             self.logger.exception(
-                "No se pudo escribir el informe agregado estado=%s; se conserva la excepcion original",
+                tr("The queue summary could not be written state=%s; the original exception is kept"),
                 terminal_state,
             )
 
@@ -1355,30 +1460,33 @@ class BatchQueue:
         }
 
     def _check_jobs(self, projects: list[Project]) -> None:
-        """Detecta al empezar los errores de configuracion que harian fallar los planos."""
+        """Find at the start the configuration errors that would make clips fail."""
         checked = set()
         for project in projects:
             key = (project.is_project, project.fingerprint())
             if key in checked:
                 continue
             checked.add(key)
-            self._check_interrupted("comprobacion de la configuracion")
+            self._check_interrupted(tr("the configuration check"))
             job = self._job(project, self.staging_base / f"check-{uuid.uuid4().hex}")
             reason = self.runner.check({**job, "detect_only": True})
             if reason is not None:
-                raise ConfigError(f"Configuracion no valida para {project.identifier}: {reason}")
+                raise ConfigError(tr(
+                    "Invalid configuration for {clip}: {reason}",
+                    clip=project.identifier, reason=reason,
+                ))
 
     def _clean_staging(self) -> None:
-        """El lock garantiza que nadie mas usa esta carpeta."""
+        """The lock guarantees that nobody else uses this folder."""
         self.staging_base.mkdir(parents=True, exist_ok=True)
         for path in self.staging_base.iterdir():
-            self.logger.warning("Limpiando staging interrumpido: %s", path)
+            self.logger.warning(tr("Cleaning interrupted staging: %s"), path)
             self._safe_cleanup(path)
 
     def _safe_cleanup(self, path: Path) -> None:
         resolved = path.resolve(strict=False)
         if resolved == self.staging_base or self.staging_base not in resolved.parents:
-            raise QueueError(f"Intento de limpieza fuera de staging: {path}")
+            raise QueueError(tr("Attempt to clean outside staging: {path}", path=path))
         if path.exists():
             shutil.rmtree(path)
 
@@ -1386,7 +1494,7 @@ class BatchQueue:
         try:
             self._safe_cleanup(path)
         except (OSError, QueueError) as exc:
-            self.logger.warning("No se pudo limpiar staging de intento %s: %s", path, exc)
+            self.logger.warning(tr("The staging of attempt %s could not be cleaned: %s"), path, exc)
 
     def _recover_or_skip(
         self,
@@ -1419,8 +1527,11 @@ class BatchQueue:
                 project,
                 status="failed",
                 error=(
-                    f"Ya hay una salida de otra version o con otros ajustes en {project.output_dir}; "
-                    "muevala o borrela para volver a renderizar"
+                    tr(
+                        "There is already an output from another version or with other settings in {path}; "
+                        "move or delete it to render again",
+                        path=project.output_dir,
+                    )
                 ),
                 finished_at=_now(),
             )
@@ -1440,7 +1551,7 @@ class BatchQueue:
             self.state.update(
                 project,
                 status="failed",
-                error=f"Salida final invalida y no se sobrescribira: {exc}",
+                error=tr("Invalid final output, it will not be overwritten: {error}", error=exc),
                 finished_at=_now(),
             )
             return "failed"
@@ -1473,9 +1584,9 @@ class BatchQueue:
         ).hexdigest()
         attempt_root.mkdir(parents=True, exist_ok=False)
         self.state.update(project, staging_dir=str(attempt_root))
-        self.logger.info("Proyecto=%s intento=%d", project.identifier, attempt)
+        self.logger.info(tr("Project=%s attempt=%d"), project.identifier, attempt)
         try:
-            self._check_interrupted("inicio de proyecto")
+            self._check_interrupted(tr("the project start"))
             export_folder = attempt_root / "output"
             export_folder.mkdir()
             preview = self._preview_path(project)
@@ -1492,7 +1603,7 @@ class BatchQueue:
                 project, warnings=result.get("warnings") or [], objects=result.get("objects")
             )
             if status == "review":
-                raise ReviewNeeded(f"{result.get('reason')}. Imagen: {preview}")
+                raise ReviewNeeded(tr("{reason}. Image: {path}", reason=result.get("reason"), path=preview))
             if status != "complete":
                 raise QueueError(f"Sammie: {result.get('reason') or status}")
             total_frames, width, height = (
@@ -1502,10 +1613,13 @@ class BatchQueue:
                 isinstance(value, int) and not isinstance(value, bool) and value > 0
                 for value in (total_frames, width, height)
             ):
-                raise QueueError("Sammie no devolvio total_frames, width y height positivos")
+                raise QueueError(tr("Sammie did not return positive total_frames, width and height"))
             if result.get("frames_written") != total_frames:
                 raise QueueError(
-                    f"Sammie reporto {result.get('frames_written')} frames, se esperaban {total_frames}"
+                    tr(
+                        "Sammie reported {written} frames, {expected} were expected",
+                        written=result.get("frames_written"), expected=total_frames,
+                    )
                 )
             outputs = expected_output_folders(project, result.get("objects"))
             self.state.update(
@@ -1515,15 +1629,15 @@ class BatchQueue:
                 expected_width=width,
                 expected_height=height,
             )
-            self._check_interrupted("exportacion")
+            self._check_interrupted(tr("the export"))
             report = validate_outputs(
                 export_folder, outputs, total_frames, width, height, self.stop_event
             )
             current_hash = hash_file(project.path, self.stop_event)
             if current_hash != project_hash:
-                raise QueueError(f"La entrada cambio durante el procesamiento: {project.path}")
+                raise QueueError(tr("The input changed during processing: {path}", path=project.path))
             write_report(export_folder, project, project_hash, result, report)
-            self._check_interrupted("reporte")
+            self._check_interrupted(tr("the report"))
             promote_output(
                 export_folder,
                 project.output_dir,
@@ -1537,7 +1651,7 @@ class BatchQueue:
                 project.output_dir, outputs, total_frames, width, height, self.stop_event
             )
             self._cleanup_attempt(attempt_root)
-            self._check_interrupted("confirmacion final")
+            self._check_interrupted(tr("the final confirmation"))
             self.state.update(
                 project,
                 status="completed",
@@ -1553,7 +1667,7 @@ class BatchQueue:
                 last_run_id=self.state.data["queue"].get("run_id"),
             )
             self.logger.info(
-                "Completado proyecto=%s frames=%d bytes=%d salida=%s",
+                tr("Completed project=%s frames=%d bytes=%d output=%s"),
                 project.identifier,
                 report.frame_count,
                 report.total_bytes,
@@ -1563,7 +1677,7 @@ class BatchQueue:
             self.state.update(
                 project,
                 status="interrupted",
-                error="Interrumpido por senal",
+                error=tr("Interrupted by a signal"),
                 finished_at=_now(),
             )
             self._cleanup_attempt(attempt_root)
@@ -1591,7 +1705,7 @@ class BatchQueue:
         try:
             summary = self._run_locked()
             terminal_state = "failed" if summary.failed else "review" if summary.review else "complete"
-            messages = {"failed": "Uno o mas planos fallaron", "review": "Hay planos por revisar"}
+            messages = {"failed": tr("One or more clips failed"), "review": tr("There are clips to review")}
             report = write_queue_reports(
                 self.config,
                 self.state,
@@ -1600,7 +1714,7 @@ class BatchQueue:
                 messages.get(terminal_state),
             )
             self.logger.info(
-                "Informe agregado estado=%s frames=%d bytes=%d fps=%s tiempo_pared=%.3fs archivo=%s",
+                tr("Queue summary state=%s frames=%d bytes=%d fps=%s wall_time=%.3fs file=%s"),
                 terminal_state,
                 report["frames_processed_this_run"],
                 report["total_bytes"],
@@ -1619,15 +1733,15 @@ class BatchQueue:
             self.process_lock.release()
 
     def preview(self) -> tuple[Path, int]:
-        """Solo selecciona, sin renderizar ni tocar el estado. Devuelve la pagina y los planos por mirar."""
+        """Only select, without rendering or touching the state. Returns the page and the clips to look at."""
         try:
             self._clean_staging()
             projects = discover_projects(self.config)
             self._check_jobs(projects)
             entries = []
             for index, project in enumerate(projects, start=1):
-                self._check_interrupted("vista previa")
-                self.logger.info("Vista previa %d/%d: %s", index, len(projects), project.identifier)
+                self._check_interrupted(tr("the preview"))
+                self.logger.info(tr("Preview %d/%d: %s"), index, len(projects), project.identifier)
                 image = self._preview_path(project)
                 image.parent.mkdir(parents=True, exist_ok=True)
                 image.unlink(missing_ok=True)
@@ -1657,7 +1771,7 @@ class BatchQueue:
                     "text": project.selection.get("text"),
                     "image": image.relative_to(self.preview_base) if image.exists() else None,
                 })
-                # Tras cada plano, para poder mirarla mientras avanza
+                # After each clip, so it can be looked at while it advances
                 write_preview_page(self.preview_base, entries)
             page = write_preview_page(self.preview_base, entries)
             return page, sum(entry["status"] != "complete" for entry in entries)
@@ -1668,9 +1782,9 @@ class BatchQueue:
         self._clean_staging()
         projects = discover_projects(self.config)
         self.discovered_ids = {project.identifier for project in projects}
-        self.logger.info("Escaneo completado: %d planos", len(projects))
+        self.logger.info(tr("Scan complete: %d clips"), len(projects))
         if not projects:
-            self.logger.warning("No se encontraron videos ni proyectos .sammie")
+            self.logger.warning(tr("No videos or .sammie projects were found"))
             return RunSummary(0, 0, 0, 0)
         self._check_jobs(projects)
 
@@ -1686,13 +1800,13 @@ class BatchQueue:
                 pending.append((project, project_hash))
             elif outcome == "skipped":
                 skipped += 1
-                self.logger.info("Omitido proyecto ya validado=%s", project.identifier)
+                self.logger.info(tr("Skipped, already validated project=%s"), project.identifier)
             elif outcome == "review":
                 review += 1
-                self.logger.warning("Sigue por revisar=%s: %s", project.identifier, record.get("error"))
+                self.logger.warning(tr("Still to review=%s: %s"), project.identifier, record.get("error"))
             else:
                 failed += 1
-                self.logger.error("Salida existente impide procesar=%s", project.identifier)
+                self.logger.error(tr("An existing output prevents processing=%s"), project.identifier)
         if not pending:
             return RunSummary(len(projects), 0, skipped, failed, review)
 
@@ -1700,7 +1814,7 @@ class BatchQueue:
         for project, project_hash in pending:
             total_attempts = self.config.job_retries + 1
             for attempt_index in range(total_attempts):
-                self._check_interrupted("cola")
+                self._check_interrupted(tr("the queue"))
                 try:
                     self._process_once(project, project_hash)
                     completed += 1
@@ -1708,12 +1822,12 @@ class BatchQueue:
                 except InterruptedRun:
                     raise
                 except ReviewNeeded as exc:
-                    self.logger.warning("Por revisar=%s: %s", project.identifier, exc)
+                    self.logger.warning(tr("To review=%s: %s"), project.identifier, exc)
                     review += 1
                     break
                 except QueueError as exc:
                     self.logger.error(
-                        "Fallo proyecto=%s intento=%d/%d: %s",
+                        tr("Failed project=%s attempt=%d/%d: %s"),
                         project.identifier,
                         attempt_index + 1,
                         total_attempts,
@@ -1723,7 +1837,7 @@ class BatchQueue:
                         self.stop_event.wait(min(2 ** attempt_index, 30))
             else:
                 failed += 1
-        self._check_interrupted("cierre de cola")
+        self._check_interrupted(tr("closing the queue"))
         return RunSummary(len(projects), completed, skipped, failed, review)
 
 
@@ -1733,15 +1847,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--config",
         type=Path,
         default=Path(__file__).with_name("config.yaml"),
-        help="Ruta al YAML de configuracion",
+        help="Path of the YAML configuration",
     )
     parser.add_argument(
-        "--modelo", choices=sorted(MODELOS_MATTING),
-        help="Usa este modelo de matting en todos los planos, tambien en los .sammie",
+        "--model", "--modelo", choices=sorted(MATTING_MODELS),
+        help="Use this matting model on every clip, .sammie projects included",
     )
     parser.add_argument(
         "--preview", action="store_true",
-        help="Solo hace la seleccion de cada plano y crea una pagina para revisarla, sin renderizar",
+        help="Only select the objects of each clip and create a page to check them, without rendering",
     )
     return parser.parse_args(argv)
 
@@ -1749,7 +1863,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
-        config = load_config(args.config, args.modelo)
+        config = load_config(args.config, args.model)
         logger = configure_logging(config.log_file)
     except (ConfigError, OSError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
@@ -1758,7 +1872,7 @@ def main(argv: list[str] | None = None) -> int:
 
     def request_stop(signum: int, frame: object) -> None:
         del frame
-        logger.warning("Recibida senal %s; solicitando parada ordenada", signum)
+        logger.warning(tr("Received signal %s; requesting a clean stop"), signum)
         stop_event.set()
 
     previous_sigint = signal.signal(signal.SIGINT, request_stop)
@@ -1767,11 +1881,11 @@ def main(argv: list[str] | None = None) -> int:
         batch = BatchQueue(config, logger, stop_event)
         if args.preview:
             page, pending = batch.preview()
-            logger.info("Vista previa lista, %d planos por mirar: %s", pending, page)
+            logger.info(tr("Preview ready, %d clips to look at: %s"), pending, page)
             return 3 if pending else 0
         summary = batch.run()
         logger.info(
-            "Resumen descubiertos=%d completados=%d omitidos=%d por_revisar=%d fallidos=%d",
+            tr("Summary discovered=%d completed=%d skipped=%d to_review=%d failed=%d"),
             summary.discovered,
             summary.completed,
             summary.skipped,
@@ -1780,13 +1894,13 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1 if summary.failed else 3 if summary.review else 0
     except InterruptedRun as exc:
-        logger.warning("Cola interrumpida: %s", exc)
+        logger.warning(tr("Queue interrupted: %s"), exc)
         return 130
     except ConfigError as exc:
         logger.error("%s", exc)
         return 2
     except QueueError as exc:
-        logger.error("Cola abortada: %s", exc)
+        logger.error(tr("Queue aborted: %s"), exc)
         return 1
     finally:
         signal.signal(signal.SIGINT, previous_sigint)

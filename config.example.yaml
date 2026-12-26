@@ -1,49 +1,51 @@
-# Copie este archivo a config.yaml y cambie las rutas por rutas absolutas de su equipo.
 # Copy this file to config.yaml and replace the paths with absolute paths on your machine.
+# En español: config.example.es.yaml
 
-# Carpeta con los videos y proyectos .sammie. Se recorre con sus subcarpetas y nunca se modifica.
-directorio_base: "/ruta/absoluta/a/los-videos"
-# Mattes, informes y vista previa. No puede estar dentro de la anterior.
-directorio_salida_base: "/ruta/absoluta/a/las-salidas"
-# Sammie-Roto-2 con sammie/headless.py y la busqueda por texto instalada.
-ruta_sammie: "/ruta/absoluta/a/Sammie-Roto-2"
+language: en  # Language of the messages, reports and preview: en, es
 
-# Una o varias, cada una en su carpeta dentro de la del plano:
-#   juntos      PNG RGB de 8 bits con todos los objetos, en combined/
-#   separados   Lo mismo para cada objeto, en object_0/, object_1/...
-#   exr         EXR de 16 bits en exr/: RGB con todos los objetos y una capa por objeto
-salidas: [juntos]
+# Folder with the videos and .sammie projects. Subfolders are included and nothing in it is changed.
+input_dir: "/absolute/path/to/the-videos"
+# Mattes, reports and preview. It cannot be inside the previous one.
+output_dir: "/absolute/path/to/the-outputs"
+# Sammie-Roto-2 with sammie/headless.py and text search installed.
+sammie_path: "/absolute/path/to/Sammie-Roto-2"
 
-# Que recortar en los videos, y en los .sammie que no tengan puntos guardados.
-seleccion:
-  texto: "person"        # En ingles. Varias cosas, separadas por comas: "person, dog"
-  objetos: todos         # todos, mayor, o un numero: los N con mas puntuacion
-  esperados: null        # Cuantos debe haber. Si hay otro numero, el plano queda por revisar
-  umbral: 0.35           # Puntuacion minima, de 0 a 1
+# One or more, each in its own folder inside the clip's folder:
+#   combined    8-bit RGB PNG with all the objects, in combined/
+#   separate    The same for each object, in object_0/, object_1/...
+#   exr         16-bit EXR in exr/: RGB with all the objects and a layer for each object
+outputs: [combined]
 
-# Ajustes de Sammie para los videos. Los .sammie conservan los suyos.
-ajustes:
+# What to select in the videos, and in .sammie projects without saved points.
+selection:
+  text: "person"         # In English. Several things, separated by commas: "person, dog"
+  objects: all           # all, largest, or a number: the N with the highest score
+  expected: null         # How many there must be. With another number, the clip is left to review
+  threshold: 0.35        # Lowest score, from 0 to 1
+
+# Sammie settings for the videos. .sammie projects keep their own.
+settings:
   sam_model: Large       # Base, Large, Efficient, Anime
   grow: 18
   matany_model: VideoMaMa  # VideoMaMa, MatAnyone, MatAnyone2, MatAnyone-E
   matany_res: 1080
 
-# Cambios para algunos planos. El patron se compara con la ruta dentro de directorio_base, con sus
-# mayusculas; * tambien incluye subcarpetas. Si coinciden varias, gana la ultima.
-excepciones: []
-#  - patron: "entrevistas/*"
-#    seleccion: {objetos: mayor}
-#  - patron: "coches/plano_03.mov"
-#    seleccion: {texto: "red car", esperados: 1}
-#    ajustes: {grow: 0}
+# Changes for some clips. The pattern is compared with the path inside input_dir and is
+# case-sensitive; * also includes subfolders. If several match, the last one wins.
+exceptions: []
+#  - pattern: "interviews/*"
+#    selection: {objects: largest}
+#  - pattern: "cars/shot_03.mov"
+#    selection: {text: "red car", expected: 1}
+#    settings: {grow: 0}
 
-# Archivos que no son planos, como los mattes que Sammie exporta junto al video.
-excluir:
+# Files that are not clips, such as the mattes that Sammie exports next to the video.
+exclude:
   - "*-Matting-*"
   - "*-Segmentation-*"
   - "*-ObjectRemoval*"
 
-reintentos_trabajo: 1
-tiempo_sin_progreso: 1800  # Segundos sin noticias de Sammie antes de darlo por bloqueado
-archivo_estado: "estado_cola.json"
-archivo_log: "cola_sammie.log"
+job_retries: 1
+stall_timeout: 1800  # Seconds without news from Sammie before it is considered stuck
+state_file: "queue_state.json"
+log_file: "sammie_queue.log"

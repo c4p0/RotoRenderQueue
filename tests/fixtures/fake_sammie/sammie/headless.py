@@ -1,6 +1,6 @@
-"""Sammie falso: cumple el contrato de sammie/headless.py sin modelos ni CUDA.
+"""Fake Sammie: follows the contract of sammie/headless.py without models or CUDA.
 
-El nombre del archivo de entrada decide lo que ocurre.
+The name of the input file decides what happens.
 """
 
 import json
@@ -77,7 +77,7 @@ def main():
     session = Path(job["session_dir"])
     session.mkdir()
     (session / "job.json").write_text(json.dumps(job), encoding="utf-8")
-    print("texto de los modelos", file=sys.stderr, flush=True)
+    print("text from the models", file=sys.stderr, flush=True)
     emit(event="progress", stage="loading", percent=0)
 
     if name == "slow":
@@ -89,7 +89,7 @@ def main():
     if name == "crash":
         os._exit(7)
     if name == "garbage":
-        print("esto no es JSON", flush=True)
+        print("this is not JSON", flush=True)
         time.sleep(60)
     marker = source.with_suffix(".fake-retry-marker")
     if name == "retry" and not marker.exists():
@@ -122,7 +122,7 @@ def main():
         for frame in range(3):
             if name == "missing-frame" and frame == 1:
                 continue
-            if folder == "exr":  # lo crea el test, porque aqui no hay OpenCV
+            if folder == "exr":  # made by the test, because there is no OpenCV here
                 shutil.copy("frame.exr", target / f"{job['output_name']}.{frame:04d}.exr")
             else:
                 write_rgb_matte_png(target / f"{job['output_name']}.{frame:04d}.png", frame)
