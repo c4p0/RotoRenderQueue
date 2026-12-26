@@ -65,11 +65,25 @@ Other options:
 | `--select --render` | The same, and then renders everything |
 | `--only "scene_03/*"` | Uses only the clips that match |
 | `--redo "shot_03*"` | Renders finished clips again. The previous output is moved to `replaced/` |
+| `--redo-changed` | The same, but only for the finished clips whose input file changed |
+| `--status` | Only prints the state of the queue as JSON, also while it runs |
 | `--model MatAnyone2` | Uses another matting model for all the clips |
 
 Patterns are compared with the path of the clip inside the input folder, with its extension.
 Write them in quotes. To select again a clip that is already rendered:
 `--select "shot_03*" --render --redo "shot_03*"`.
+
+Clips added to the input folder, or replaced, while the queue renders are rendered at the end of
+the same run.
+
+### From Sammie
+
+The **Queue** menu of [this Sammie-Roto-2](https://github.com/c4p0/Sammie-Roto-2/tree/feat/text-search)
+adds the open project to the input folder, starts the queue, shows how each clip is going and stops
+it. The first time it asks for the folder of RotoRenderQueue and for `config.yaml`, whose `mode` has
+to be `projects` or `mixed`. The queue goes on if Sammie is closed. It starts with `--redo-changed`,
+so a finished project that is added again is rendered again, and its previous output goes to
+`replaced/`.
 
 ## Input
 

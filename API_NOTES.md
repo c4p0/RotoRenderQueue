@@ -74,6 +74,19 @@ The job is described at the start of `sammie/select_points.py`:
 Each clip gives a `saved` message with its `points`, `skipped`, or `failed` with a `reason`, and
 the queue writes each selection as soon as it arrives. There is no time limit.
 
+## State for other programs
+
+`main.py --config config.yaml --status` prints one JSON object. It changes nothing, and it can be
+used while the queue runs. If the configuration or the state are not valid, it prints the reason to
+standard error and exits with `2`.
+
+- `input_dir`, `output_dir`, `log_file`, `mode`: from the configuration.
+- `running`, `pid`: whether a queue is using this state file. `SIGTERM` stops it cleanly.
+- `state`: `pending`, `running`, `complete`, `review`, `failed` or `interrupted`, with a `message`.
+- `clips`: a list with `name`, `status`, `stage` and `percent` (only while it renders), `error`,
+  `warnings` and `output_dir`. `status` is `pending`, `running`, `completed`, `review`, `failed`,
+  `interrupted` or `changed`: the input file is newer than what is known about it.
+
 ## What the queue verifies
 
 - That the folders of the requested outputs are there, and no others.

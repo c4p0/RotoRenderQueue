@@ -25,6 +25,7 @@ from roto_render_queue import messages
 
 ROOT = Path(__file__).resolve().parents[1]
 FAKE_SAMMIE = ROOT / "tests" / "fixtures" / "fake_sammie"
+queue.SETTLE_SECONDS = 0.2
 
 
 def write_png(
@@ -268,6 +269,120 @@ class ModesAndManualSelectionTests(unittest.TestCase):
             with self.assertRaisesRegex(queue.ConfigError, "No clip matches"):
                 self.batch(**options).run()
 
+    def while_rendering(self, action):
+        """Do something when the first clip starts to render."""
+        real_run = queue.SammieRunner.run
+        actions = [action]
+
+        def run(*args):
+            if actions:
+                actions.pop()()
+            return real_run(*args)
+
+        return mock.patch.object(queue.SammieRunner, "run", run)
+
+    def test_clips_added_or_replaced_while_rendering_are_rendered_too(self):
+        fixture = self.fixture("a.sammie", "b.sammie")
+
+        def change():
+            (fixture.projects / "0-new.sammie").write_bytes(b"new")
+            (fixture.projects / "b.sammie").write_bytes(b"other points")
+            (fixture.projects / ".half.sammie").write_bytes(b"still being saved")
+
+        with self.while_rendering(change):
+            self.assertEqual(self.counts(self.batch().run()), (3, 0, 0, 0))
+        self.assertEqual(self.record("b.sammie")["attempts"], 1)
+        self.assertEqual(self.record("b.sammie")["project_hash"],
+                         queue.hash_file(fixture.projects / "b.sammie"))
+        self.assertEqual(self.counts(self.batch().run()), (0, 3, 0, 0))
+
+    def test_only_also_applies_to_the_clips_added_while_rendering(self):
+        fixture = self.fixture("a.sammie")
+        with self.while_rendering(lambda: (fixture.projects / "z.sammie").write_bytes(b"new")):
+            self.assertEqual(self.counts(self.batch(only=("a*",)).run()), (1, 0, 0, 0))
+
+    def test_a_file_being_copied_is_waited_for(self):
+        fixture = self.fixture("a.sammie")
+        path = fixture.projects / "copied.sammie"
+
+        def copy():
+            path.write_bytes(b"0")
+
+            def grow():
+                for _ in range(8):
+                    time.sleep(0.1)
+                    with path.open("ab") as handle:
+                        handle.write(b"0")
+
+            thread = threading.Thread(target=grow)
+            thread.start()
+            self.addCleanup(thread.join)
+
+        with self.while_rendering(copy), mock.patch.object(queue, "SETTLE_SECONDS", 0.5):
+            self.assertEqual(self.counts(self.batch().run()), (2, 0, 0, 0))
+        self.assertEqual(self.record("copied.sammie")["attempts"], 1)
+        self.assertEqual(self.record("copied.sammie")["project_hash"], queue.hash_file(path))
+
+    def test_redo_changed_only_renders_again_what_changed(self):
+        fixture = self.fixture("a.sammie", "b.sammie")
+        self.batch().run()
+        (fixture.outputs / "a" / "report.txt").write_text("the first one")
+        (fixture.projects / "a.sammie").write_bytes(b"other points")
+        self.assertEqual(self.counts(self.batch().run()), (0, 1, 1, 0))
+        self.assertEqual(self.counts(self.batch(redo_changed=True).run()), (1, 1, 0, 0))
+        reports = list((fixture.outputs / "replaced").rglob("report.txt"))
+        self.assertEqual([path.read_text() for path in reports], ["the first one"])
+        self.assertEqual(self.counts(self.batch(redo_changed=True).run()), (0, 2, 0, 0))
+        # Other settings are not another input
+        self.assertEqual(self.counts(self.batch("MatAnyone2", redo_changed=True).run()), (0, 0, 2, 0))
+
+    def test_status_of_each_clip(self):
+        fixture = self.fixture("a.sammie", "no-points.sammie", mode="projects", language="es")
+        self.addCleanup(messages.set_language, "en")
+        config = queue.load_config(fixture.config_path)
+
+        def clips():
+            return {clip["name"]: clip["status"] for clip in queue.queue_status(config)["clips"]}
+
+        self.assertEqual(clips(), {"a.sammie": "pending", "no-points.sammie": "pending"})
+        self.assertFalse(config.state_file.exists())
+        seen = []
+        with self.while_rendering(lambda: seen.append(queue.queue_status(config))):
+            self.batch().run()
+        self.assertEqual((seen[0]["running"], seen[0]["pid"], seen[0]["state"]), (True, os.getpid(), "running"))
+        self.assertEqual(seen[0]["clips"][0]["status"], "running")
+        self.assertEqual(self.record("a.sammie")["stage"], "loading")
+
+        before = config.state_file.read_bytes()
+        self.assertEqual(clips(), {"a.sammie": "completed", "no-points.sammie": "review"})
+        status = queue.queue_status(config)
+        self.assertEqual((status["running"], status["state"]), (False, "review"))
+        self.assertEqual(status["input_dir"], str(fixture.projects))
+        os.utime(fixture.projects / "a.sammie", (time.time() + 5,) * 2)
+        self.assertEqual(clips()["a.sammie"], "changed")
+        self.assertEqual(config.state_file.read_bytes(), before)
+
+        # A queue that was killed does not look as if it was still running
+        state = json.loads(before)
+        state["queue"]["terminal_state"] = state["projects"]["no-points.sammie"]["status"] = "running"
+        config.state_file.write_text(json.dumps(state))
+        self.assertEqual(queue.queue_status(config)["state"], "interrupted")
+        self.assertEqual(clips()["no-points.sammie"], "interrupted")
+        config.state_file.write_text("{")
+        with self.assertRaises(queue.QueueError):
+            queue.queue_status(config)
+
+    def test_status_from_the_command_line_only_prints_json(self):
+        fixture = self.fixture("a.sammie")
+        command = [sys.executable, str(ROOT / "roto_render_queue" / "main.py"), "--status", "--config"]
+        done = subprocess.run([*command, str(fixture.config_path)], capture_output=True, text=True, timeout=60)
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+        self.assertEqual(json.loads(done.stdout)["clips"][0]["name"], "a.sammie")
+        self.assertEqual([path.name for path in fixture.config_path.parent.iterdir()], ["config.yaml"])
+        done = subprocess.run([*command, "/nowhere.yaml"], capture_output=True, text=True, timeout=60)
+        self.assertEqual((done.returncode, done.stdout), (2, ""))
+        self.assertIn("ERROR", done.stderr)
+
     def test_alternative_texts(self):
         fixture = self.fixture("shot.mov", selection={"text": ["person ", "dancer"]})
         self.batch().run()
@@ -350,7 +465,7 @@ class ModesAndManualSelectionTests(unittest.TestCase):
         fixture = self.fixture("good.mov", "nobody2.mov")
         config = ["--config", str(fixture.config_path)]
         for options in (["--preview", "--select"], ["--render"], ["--redo", "a", "--preview"],
-                        ["--redo", "a", "--select"]):
+                        ["--redo", "a", "--select"], ["--redo-changed", "--preview"], ["--status", "--preview"]):
             with self.assertRaises(SystemExit), mock.patch("sys.stderr"):
                 queue.parse_args(config + options)
         done = subprocess.run(

@@ -227,6 +227,7 @@ SPANISH = {
     "Previous output set aside=%s: %s": "Salida anterior apartada=%s: %s",
     "Manual selection finished. Clips still to look at: %d":
         "Selección manual terminada. Planos por mirar: %d",
+    "Clips added while rendering: %d": "Planos añadidos durante el render: %d",
 }
 
 _spanish = False

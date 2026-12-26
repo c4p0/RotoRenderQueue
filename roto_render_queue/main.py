@@ -64,6 +64,8 @@ OLD_KEYS = {
 }
 OLD_VALUES = {"juntos": "combined", "separados": "separate", "todos": "all", "mayor": "largest"}
 CHECK_TIMEOUT = 60.0
+SETTLE_SECONDS = 10  # A new input that changed more recently may still be being copied
+MAX_LOOKS = 3  # Times that a run takes a clip whose file keeps changing
 CANCEL_TIMEOUT = 20.0
 KILL_TIMEOUT = 5.0
 STATE_SCHEMA_VERSION = 3
@@ -89,6 +91,10 @@ class InterruptedRun(QueueError):
 
 class ReviewNeeded(QueueError):
     """The automatic selection is unclear and a person has to look at it."""
+
+
+class InputChanged(QueueError):
+    """The input is not the one that was looked at, so trying again with the same data is useless."""
 
 
 @dataclass(frozen=True)
@@ -803,6 +809,8 @@ class StateStore:
             error=None,
             last_run_id=run_id,
             previous=None,
+            stage=None,
+            percent=None,
             search=project.search,
             **run_values,
         )
@@ -890,11 +898,16 @@ class SammieRunner:
             )) from exc
         return None if result.get("status") == "complete" else str(result.get("reason"))
 
-    def run(self, job: dict[str, object], stop_event: threading.Event) -> dict[str, object]:
-        """Run the job and return its result, whatever its status."""
+    def run(
+        self,
+        job: dict[str, object],
+        stop_event: threading.Event,
+        on_step: Callable[[object, object], None] | None = None,
+    ) -> dict[str, object]:
+        """Run the job and return its result, whatever its status. on_step gets the stage and percent."""
         return self._run(
             self._command("--cancel-on-eof"), job, stop_event, str(job["input"]),
-            self.config.stall_timeout, self._log_progress(),
+            self.config.stall_timeout, self._log_progress(on_step),
         )
 
     def select(
@@ -909,7 +922,9 @@ class SammieRunner:
             math.inf, on_message,
         )
 
-    def _log_progress(self) -> Callable[[dict[str, object]], None]:
+    def _log_progress(
+        self, on_step: Callable[[object, object], None] | None = None
+    ) -> Callable[[dict[str, object]], None]:
         last_logged: tuple[object, int] | None = None
 
         def log(message: dict[str, object]) -> None:
@@ -919,6 +934,8 @@ class SammieRunner:
             if step != last_logged:
                 last_logged = step
                 self.logger.info("%s %s%%", stage, percent)
+                if on_step is not None:
+                    on_step(stage, percent)
 
         return log
 
@@ -1527,9 +1544,11 @@ class BatchQueue:
         stop_event: threading.Event,
         only: tuple[str, ...] = (),
         redo: tuple[str, ...] = (),
+        redo_changed: bool = False,
     ):
         self.only = only
         self.redo = redo
+        self.redo_changed = redo_changed
         self.config = config
         self.logger = logger
         self.stop_event = stop_event
@@ -1729,7 +1748,7 @@ class BatchQueue:
                 "output_name": project.output_dir.name,
                 "outputs": list(project.outputs),
                 "preview_path": str(preview),
-            }, self.stop_event)
+            }, self.stop_event, lambda stage, percent: self.state.update(project, stage=stage, percent=percent))
             status = result.get("status")
             self.state.update(
                 project, warnings=result.get("warnings") or [], objects=result.get("objects")
@@ -1767,7 +1786,7 @@ class BatchQueue:
             )
             current_hash = hash_file(project.path, self.stop_event)
             if current_hash != project_hash:
-                raise QueueError(tr("The input changed during processing: {path}", path=project.path))
+                raise InputChanged(tr("The input changed during processing: {path}", path=project.path))
             write_report(export_folder, project, project_hash, result, report)
             self._check_interrupted(tr("the report"))
             promote_output(
@@ -1825,7 +1844,7 @@ class BatchQueue:
             )
             self._cleanup_attempt(attempt_root)
             self.state.update(project, staging_dir=None)
-            if review:
+            if review or isinstance(exc, InputChanged):
                 raise
             raise QueueError(str(exc)) from exc
         finally:
@@ -2015,62 +2034,94 @@ class BatchQueue:
 
     def _run_locked(self) -> RunSummary:
         self._clean_staging()
+        outcomes: dict[str, str] = {}  # The last one of each clip
+        seen: dict[str, tuple[int, int] | None] = {}
         projects = self._discover()
-        self.discovered_ids = {project.identifier for project in projects}
         self.logger.info(tr("Scan complete: %d clips"), len(projects))
         if not projects:
             self.logger.warning(tr("No videos or .sammie projects were found"))
-            return RunSummary(0, 0, 0, 0)
-        self._check_jobs(projects)
-        redo = self._matching(projects, self.redo) if self.redo else []
-        replaced = self.config.output_base / REPLACED_DIR_NAME / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        redo = self.redo
+        looks: dict[str, int] = {}
+        while projects:
+            self.discovered_ids |= {project.identifier for project in projects}
+            for project in projects:
+                seen[project.identifier] = _file_signature(project.path)
+                looks[project.identifier] = looks.get(project.identifier, 0) + 1
+            self._check_jobs(projects)
+            self._run_projects(projects, self._matching(projects, redo) if redo else [], outcomes)
+            redo = ()
+            projects = self._new_inputs(seen, {name for name, count in looks.items() if count >= MAX_LOOKS})
+            if projects:
+                self.logger.info(tr("Clips added while rendering: %d"), len(projects))
+        self._check_interrupted(tr("closing the queue"))
+        results = list(outcomes.values())
+        return RunSummary(
+            len(results), *(results.count(name) for name in ("completed", "skipped", "failed", "review"))
+        )
 
-        pending: list[tuple[Project, str]] = []
-        skipped = 0
-        failed = 0
-        review = 0
+    def _new_inputs(self, seen: dict[str, tuple[int, int] | None], ignored: set[str]) -> list[Project]:
+        """Clips added or replaced since they were looked at, once nobody is writing them."""
+        while True:
+            self._check_interrupted(tr("the queue"))
+            projects = [
+                project for project in discover_projects(self.config)
+                if (not self.only or _matches(project.identifier, self.only))
+                and project.identifier not in ignored
+                and seen.get(project.identifier) != _file_signature(project.path)
+            ]
+            now = time.time()
+            if not any(0 <= now - _modified(project.path) < SETTLE_SECONDS for project in projects):
+                return projects
+            self.stop_event.wait(min(1, SETTLE_SECONDS))
+
+    def _run_projects(self, projects: list[Project], redo: list[Project], outcomes: dict[str, str]) -> None:
+        replaced = self.config.output_base / REPLACED_DIR_NAME / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        pending: list[tuple[Project, str, tuple[int, int] | None]] = []
         for project in projects:
+            signature = _file_signature(project.path)
             project_hash = hash_file(project.path, self.stop_event)
             record = self.state.prepare(project, project_hash)
-            if self._outdated_points(project, project_hash) and (project in redo or not project.output_dir.exists()):
+            render_again = project in redo or (self.redo_changed and self._input_changed(record, project_hash))
+            if self._outdated_points(project, project_hash) and (render_again or not project.output_dir.exists()):
                 self.state.update(
                     project, status="review", finished_at=_now(),
                     error=tr("The input changed after selecting it by hand. Select it again"),
                 )
                 outcome = "review"
-            elif project in redo:
+            elif render_again:
                 self._set_aside(project, replaced)
                 outcome = "process"
             else:
                 outcome = self._recover_or_skip(project, record, project_hash)
             if outcome == "process":
-                pending.append((project, project_hash))
-            elif outcome == "skipped":
-                skipped += 1
+                pending.append((project, project_hash, signature))
+                continue
+            outcomes[project.identifier] = outcome
+            if outcome == "skipped":
                 self.logger.info(tr("Skipped, already validated project=%s"), project.identifier)
             elif outcome == "review":
-                review += 1
                 self.logger.warning(tr("Still to review=%s: %s"), project.identifier, record.get("error"))
             else:
-                failed += 1
                 self.logger.error(tr("An existing output prevents processing=%s"), project.identifier)
-        if not pending:
-            return RunSummary(len(projects), 0, skipped, failed, review)
 
-        completed = 0
-        for project, project_hash in pending:
+        for project, project_hash, signature in pending:
             total_attempts = self.config.job_retries + 1
+            outcome = "failed"
             for attempt_index in range(total_attempts):
                 self._check_interrupted(tr("the queue"))
                 try:
+                    if _file_signature(project.path) != signature:
+                        error = tr("The input changed during processing: {path}", path=project.path)
+                        self.state.update(project, status="failed", error=error, finished_at=_now())
+                        raise InputChanged(error)
                     self._process_once(project, project_hash)
-                    completed += 1
+                    outcome = "completed"
                     break
                 except InterruptedRun:
                     raise
                 except ReviewNeeded as exc:
                     self.logger.warning(tr("To review=%s: %s"), project.identifier, exc)
-                    review += 1
+                    outcome = "review"
                     break
                 except QueueError as exc:
                     self.logger.error(
@@ -2080,12 +2131,104 @@ class BatchQueue:
                         total_attempts,
                         exc,
                     )
+                    if isinstance(exc, InputChanged):
+                        break
                     if attempt_index + 1 < total_attempts:
                         self.stop_event.wait(min(2 ** attempt_index, 30))
-            else:
-                failed += 1
-        self._check_interrupted(tr("closing the queue"))
-        return RunSummary(len(projects), completed, skipped, failed, review)
+            outcomes[project.identifier] = outcome
+
+    @staticmethod
+    def _input_changed(record: dict[str, object], project_hash: str) -> bool:
+        """True if the finished output was rendered from another version of the input."""
+        finished = record.get("previous")
+        return (
+            record.get("status") != "completed"
+            and isinstance(finished, dict)
+            and finished.get("project_hash") != project_hash
+        )
+
+
+def _modified(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def _file_signature(path: Path) -> tuple[int, int] | None:
+    try:
+        metadata = path.stat()
+    except OSError:
+        return None
+    return metadata.st_mtime_ns, metadata.st_size
+
+
+def _lock_holder(path: Path) -> int | None:
+    """PID that holds the lock. It is only looked up: taking it could stop a queue that is starting."""
+    try:
+        inode = path.stat().st_ino
+        pid = json.loads(path.read_text(encoding="utf-8"))["pid"]
+        locks = Path("/proc/locks").read_text(encoding="utf-8")
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    for line in locks.splitlines():
+        fields = line.split()  # 1: FLOCK ADVISORY WRITE pid major:minor:inode 0 EOF
+        if len(fields) >= 6 and fields[1] == "FLOCK" and fields[4] == str(pid) and (
+            fields[5].rsplit(":", 1)[-1] == str(inode)
+        ):
+            return pid
+    return None
+
+
+def queue_status(config: QueueConfig) -> dict[str, object]:
+    """What another program needs to show the queue. It changes nothing and needs no lock."""
+    pid = _lock_holder(config.state_file.with_name(config.state_file.name + ".lock"))
+    data: dict[str, object] = {}
+    if config.state_file.exists():
+        try:
+            data = _mapping(json.loads(config.state_file.read_text(encoding="utf-8")), "state_file")
+        except (OSError, ValueError, ConfigError) as exc:
+            raise QueueError(
+                tr("The state {path} cannot be read: {error}", path=config.state_file, error=exc)
+            ) from exc
+    records = data.get("projects")
+    records = records if isinstance(records, dict) else {}
+    queue = data.get("queue")
+    queue = queue if isinstance(queue, dict) else {}
+
+    clips = []
+    for project in discover_projects(config):
+        record = records.get(project.identifier)
+        record = record if isinstance(record, dict) else {}
+        status = record.get("status", "pending")
+        started = record.get("started_at")
+        if status == "running" and pid is None:
+            status = "interrupted"
+        elif status in ("completed", "failed", "review") and isinstance(started, str) and (
+            _modified(project.path) > datetime.fromisoformat(started).timestamp()
+        ):
+            status = "changed"  # The input is newer, so what is known is about another version
+        clips.append({
+            "name": project.identifier,
+            "status": status,
+            "stage": record.get("stage") if status == "running" else None,
+            "percent": record.get("percent") if status == "running" else None,
+            "error": record.get("error") if status in ("failed", "review") else None,
+            "warnings": record.get("warnings") or [] if status == "completed" else [],
+            "output_dir": str(project.output_dir),
+        })
+    state = queue.get("terminal_state") or "pending"
+    return {
+        "input_dir": str(config.base_dir),
+        "output_dir": str(config.output_base),
+        "log_file": str(config.log_file),
+        "mode": config.mode,
+        "running": pid is not None,
+        "pid": pid,
+        "state": "interrupted" if state == "running" and pid is None else state,
+        "message": queue.get("terminal_message"),
+        "clips": clips,
+    }
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -2117,13 +2260,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--redo", nargs="+", default=[], metavar="PATTERN",
         help="Render again the clips that match. The previous output is moved to replaced/",
     )
+    parser.add_argument(
+        "--redo-changed", action="store_true",
+        help="Like --redo, for the finished clips whose input file changed",
+    )
+    parser.add_argument(
+        "--status", action="store_true",
+        help="Only print the state of the queue and its clips, as JSON. It can be used while it runs",
+    )
     args = parser.parse_args(argv)
+    if args.status and (args.preview or args.select is not None or args.redo or args.redo_changed or args.only):
+        parser.error("--status can only be used with --config and --model")
     if args.preview and args.select is not None:
         parser.error("--preview and --select cannot be used together")
     if args.render and args.select is None:
         parser.error("--render is only for --select")
-    if args.redo and (args.preview or (args.select is not None and not args.render)):
-        parser.error("--redo is only for rendering")
+    if (args.redo or args.redo_changed) and (args.preview or (args.select is not None and not args.render)):
+        parser.error("--redo and --redo-changed are only for rendering")
     return args
 
 
@@ -2131,8 +2284,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
         config = load_config(args.config, args.model)
+        if args.status:
+            print(json.dumps(queue_status(config), ensure_ascii=False))
+            return 0
         logger = configure_logging(config.log_file)
-    except (ConfigError, OSError) as exc:
+    except (ConfigError, QueueError, OSError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
     stop_event = threading.Event()
@@ -2145,13 +2301,13 @@ def main(argv: list[str] | None = None) -> int:
     previous_sigint = signal.signal(signal.SIGINT, request_stop)
     previous_sigterm = signal.signal(signal.SIGTERM, request_stop)
     try:
-        batch = BatchQueue(config, logger, stop_event, tuple(args.only), tuple(args.redo))
+        batch = BatchQueue(config, logger, stop_event, tuple(args.only), tuple(args.redo), args.redo_changed)
         if args.select is not None:
             pending = batch.select(tuple(args.select))
             logger.info(tr("Manual selection finished. Clips still to look at: %d"), pending)
             if not args.render:
                 return 3 if pending else 0
-            batch = BatchQueue(config, logger, stop_event, tuple(args.only), tuple(args.redo))
+            batch = BatchQueue(config, logger, stop_event, tuple(args.only), tuple(args.redo), args.redo_changed)
         if args.preview:
             page, pending = batch.preview()
             logger.info(tr("Preview ready, %d clips to look at: %s"), pending, page)

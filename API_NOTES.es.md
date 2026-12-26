@@ -74,6 +74,20 @@ El trabajo se describe al principio de `sammie/select_points.py`:
 Cada plano da un mensaje `saved` con sus `points`, `skipped`, o `failed` con un `reason`, y la
 cola escribe cada selección en cuanto llega. No hay límite de tiempo.
 
+## Estado para otros programas
+
+`main.py --config config.yaml --status` escribe un objeto JSON. No cambia nada y se puede usar
+mientras la cola funciona. Si la configuración o el estado no son válidos, escribe el motivo en la
+salida de errores y termina con `2`.
+
+- `input_dir`, `output_dir`, `log_file`, `mode`: de la configuración.
+- `running`, `pid`: si hay una cola usando ese archivo de estado. `SIGTERM` la detiene de forma
+  ordenada.
+- `state`: `pending`, `running`, `complete`, `review`, `failed` o `interrupted`, con un `message`.
+- `clips`: lista con `name`, `status`, `stage` y `percent` (solo mientras renderiza), `error`,
+  `warnings` y `output_dir`. `status` es `pending`, `running`, `completed`, `review`, `failed`,
+  `interrupted` o `changed`: el archivo de entrada es más nuevo que lo que se sabe de él.
+
 ## Lo que la cola comprueba
 
 - Que estén las carpetas de las salidas pedidas y ninguna más.

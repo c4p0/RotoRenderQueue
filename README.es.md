@@ -65,11 +65,25 @@ Otras opciones:
 | `--select --render` | Lo mismo, y después lo renderiza todo |
 | `--only "escena_03/*"` | Usa solo los planos que coincidan |
 | `--redo "plano_03*"` | Repite planos terminados. La salida anterior pasa a `replaced/` |
+| `--redo-changed` | Lo mismo, pero solo con los planos terminados cuyo archivo de entrada cambió |
+| `--status` | Solo escribe el estado de la cola en JSON, también mientras funciona |
 | `--model MatAnyone2` | Usa otro modelo de matting en todos los planos |
 
 Los patrones se comparan con la ruta del plano dentro de la carpeta de entrada, con su
 extensión. Escríbalos entre comillas. Para volver a seleccionar un plano ya renderizado:
 `--select "plano_03*" --render --redo "plano_03*"`.
+
+Los planos que se añadan a la carpeta de entrada, o se reemplacen, mientras la cola renderiza se
+procesan al final de la misma ejecución.
+
+### Desde Sammie
+
+El menú **Queue** de [este Sammie-Roto-2](https://github.com/c4p0/Sammie-Roto-2/tree/feat/text-search)
+añade el proyecto abierto a la carpeta de entrada, inicia la cola, muestra cómo va cada plano y la
+detiene. La primera vez pide la carpeta de RotoRenderQueue y el `config.yaml`, cuyo `mode` debe ser
+`projects` o `mixed`. La cola sigue aunque se cierre Sammie. Se inicia con `--redo-changed`, así que
+un proyecto terminado que se añade otra vez se renderiza de nuevo, y su salida anterior pasa a
+`replaced/`.
 
 ## Qué entra
 
