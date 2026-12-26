@@ -28,6 +28,9 @@ and Sammie cancels the job.
 }
 ```
 
+`text` can also be a list, to try them in order. For a clip selected by hand, `points` is added
+with the points and `selection` is `null`. It is also `null` in `projects` mode.
+
 `<staging>` is the queue's temporary folder for the clip, and `<output_dir>` the output
 folder.
 
@@ -40,12 +43,36 @@ One JSON line per message on standard output: `{"event": "progress", "stage", "p
 and, at the end, one `{"event": "result", "status": ...}`:
 
 - `complete` (code 0): `total_frames`, `width`, `height`, `frames_written`, `outputs`, `objects`,
-  `selected_frame`, `source`, `settings`, `warnings`.
-- `review` (3): the selection is unclear; `reason` says why. It is not retried.
+  `selected_frame`, `source`, `settings`, `warnings`. If a text was searched, also `points`.
+- `review` (3): the selection is unclear; `reason` says why, and `points` has what was found. It is not retried.
 - `error` (1): `reason`. It is retried `job_retries` times.
 - `cancelled` (130).
 
 Sammie's standard error goes to `sammie_queue.sammie.log`, next to `log_file`.
+
+## Selecting by hand
+
+`--select` opens one window for all the clips:
+
+```text
+.venv/bin/python -m sammie.select_points -
+```
+
+The job is described at the start of `sammie/select_points.py`:
+
+```json
+{
+  "session_dir": "<staging>/session",
+  "language": "en",
+  "clips": [
+    {"input": "/videos/shot.mov", "name": "shot.mov", "reason": "Nothing was found",
+     "points": [], "settings": {"sam_model": "Large"}}
+  ]
+}
+```
+
+Each clip gives a `saved` message with its `points`, `skipped`, or `failed` with a `reason`, and
+the queue writes each selection as soon as it arrives. There is no time limit.
 
 ## What the queue verifies
 

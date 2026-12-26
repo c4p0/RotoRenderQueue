@@ -2,15 +2,22 @@
 
 [English](README.md) | **Español**
 
-Cola para Linux que recorta una carpeta entera de vídeos con
-[Sammie-Roto-2](https://github.com/Zarxrax/Sammie-Roto-2), sin abrir su interfaz. Se
-indica qué recortar con un texto, como `person`, y la cola busca, sigue y extrae el
-matte de cada plano. No hace falta marcar puntos antes.
+Cola para Linux que recorta una carpeta entera de planos con
+[Sammie-Roto-2](https://github.com/Zarxrax/Sammie-Roto-2). Hay tres formas de indicar qué
+recortar, y se pueden combinar:
+
+- **Por texto**: se escribe `person`, por ejemplo, y la cola lo busca en cada vídeo. No hace
+  falta marcar puntos antes.
+- **Proyectos guardados**: se preparan los planos en Sammie, se guardan como proyectos
+  `.sammie` y la cola renderiza la carpeta entera.
+- **A mano**: cuando el texto no funciona en un plano, la cola abre Sammie para
+  seleccionarlo, un plano tras otro, y los renderiza todos después.
 
 Requisitos:
 
 - Linux con Python 3.10+.
-- Un Sammie-Roto-2 con `sammie/headless.py` y la búsqueda por texto instalada (el
+- Un Sammie-Roto-2 con `sammie/headless.py` y, para seleccionar a mano,
+  `sammie/select_points.py`. Para seleccionar por texto necesita la búsqueda por texto (el
   instalador pregunta por ella). Los modelos que falten se descargan la primera vez.
 - Las dependencias de este paquete.
 
@@ -24,6 +31,7 @@ Las claves principales de `config.yaml` (`config.example.es.yaml` las explica to
 | Clave | Significado |
 | --- | --- |
 | `language` | Idioma de los mensajes, informes y vista previa: `en` o `es` |
+| `mode` | Qué entradas usar: `mixed`, `projects` o `auto` |
 | `input_dir` | Carpeta con los vídeos y proyectos |
 | `output_dir` | Carpeta de salidas |
 | `sammie_path` | Carpeta de Sammie-Roto-2 |
@@ -48,22 +56,69 @@ Los motivos y avisos que da Sammie están siempre en inglés.
 El primer paso crea `preview/index.html` en la carpeta de salidas, con una imagen
 de la selección de cada plano y los dudosos al principio.
 
+Otras opciones:
+
+| Opción | Qué hace |
+| --- | --- |
+| `--select` | Selecciona por texto y abre Sammie con los planos por revisar |
+| `--select "plano_03*"` | Abre los planos que coincidan, aunque su selección parezca buena |
+| `--select --render` | Lo mismo, y después lo renderiza todo |
+| `--only "escena_03/*"` | Usa solo los planos que coincidan |
+| `--redo "plano_03*"` | Repite planos terminados. La salida anterior pasa a `replaced/` |
+| `--model MatAnyone2` | Usa otro modelo de matting en todos los planos |
+
+Los patrones se comparan con la ruta del plano dentro de la carpeta de entrada, con su
+extensión. Escríbalos entre comillas. Para volver a seleccionar un plano ya renderizado:
+`--select "plano_03*" --render --redo "plano_03*"`.
+
 ## Qué entra
+
+`mode` elige qué se usa de la carpeta de entrada:
+
+- `mixed` (por defecto): vídeos y proyectos `.sammie`.
+- `projects`: solo proyectos `.sammie`, con los puntos y ajustes que tienen guardados. No hacen
+  falta `selection` ni `settings`. Un proyecto sin puntos queda por revisar.
+- `auto`: solo vídeos, seleccionados por texto.
+
+Sobre cada tipo de archivo:
 
 - Vídeos `.mov .mp4 .m4v .mkv .avi .webm`: selección por texto con `selection` y
   `settings`, que `exceptions` puede cambiar para algunos planos.
 - Proyectos `.sammie`: usan sus puntos y sus ajustes guardados. Si no tienen puntos, se
-  busca el texto. Solo cambian sus ajustes una excepción o `--model`.
-- Si un vídeo tiene al lado un `.sammie` con el mismo nombre, manda el proyecto.
+  busca el texto, salvo en el modo `projects`. Solo cambian sus ajustes una excepción o `--model`.
+- En el modo `mixed`, si un vídeo tiene al lado un `.sammie` con el mismo nombre, manda el proyecto.
 
 ## Planos por revisar
 
 Si no aparece nada, o hay un número de objetos distinto de `expected`, el plano queda
-como `review`: no se renderiza y la cola sigue. Para resolverlo, añada una excepción, o
-abra el vídeo en Sammie, marque los puntos y guarde el proyecto junto al vídeo con el
-mismo nombre. Después vuelva a lanzar la cola.
+como `review`: no se renderiza y la cola sigue. Hay varias formas de resolverlo:
 
-Límites de la selección por texto:
+- Seleccionarlo a mano con `--select`.
+- Dar varios textos, como en `text: ["person", "dancer"]`: cada uno se prueba solo si los
+  anteriores no dieron un resultado claro.
+- Añadir una excepción con otro texto, o sin `expected`.
+
+Después vuelva a lanzar la cola.
+
+### Selección a mano
+
+`--select` hace primero la selección automática de los planos sin renderizar. Después abre
+Sammie con cada uno de los dudosos, con lo que se haya encontrado ya marcado. Corrija los
+puntos y use los botones de arriba:
+
+- **Guardar y seguir**: conserva los puntos y pasa al plano siguiente.
+- **Omitir**: deja el plano por revisar.
+- **Terminar**: cierra la ventana. Lo guardado se conserva, y `--select` continúa con el resto.
+
+Solo se guardan los puntos, en `selections/` dentro de la carpeta de salidas: la carpeta de
+entrada no cambia, y el plano se renderiza con los ajustes de la cola, no con los que se muevan
+en la ventana. Para volver a la selección automática, borre ahí el archivo del plano. Si el
+vídeo cambia, hay que seleccionarlo otra vez.
+
+La ventana usa su propia sesión, así que no toca la que haya abierta en Sammie. Necesita un
+escritorio: por SSH, `--select` solo da un error.
+
+### Límites de la selección por texto
 
 - Se busca en cinco frames repartidos por el plano, pero se selecciona en uno solo: el
   primero, salvo que en otro la detección sea bastante más segura. Si alguien entra
@@ -86,8 +141,8 @@ Los frames van de `0000` en adelante. En la carpeta de salidas quedan también
 `queue_summary.md` y `queue_summary.json`.
 
 La cola nunca sobrescribe una salida. Un plano terminado se omite tras validar otra vez
-sus archivos. Si cambian su entrada, su selección o sus ajustes, hay que mover o borrar
-su carpeta para renderizarlo de nuevo. Ctrl+C detiene la cola de forma ordenada, y al
+sus archivos. Si cambian su entrada, su selección o sus ajustes, use `--redo` para
+renderizarlo de nuevo. Ctrl+C detiene la cola de forma ordenada, y al
 relanzarla continúa por donde iba.
 
 Códigos de salida: `0` todo bien, `1` algún fallo, `2` configuración no válida, `3` hay

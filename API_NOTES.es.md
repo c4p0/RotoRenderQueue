@@ -29,6 +29,9 @@ cierra y Sammie cancela el trabajo.
 }
 ```
 
+`text` también puede ser una lista, para probarlos en orden. En un plano seleccionado a mano se
+añade `points` con los puntos y `selection` es `null`. También es `null` en el modo `projects`.
+
 `<staging>` es la carpeta temporal del plano en la cola, y `<output_dir>` la de salidas.
 
 `--preview` añade `"detect_only": true` y no envía las claves de salida. Antes de empezar,
@@ -40,12 +43,36 @@ Una línea JSON por mensaje en la salida estándar: `{"event": "progress", "stag
 y, al final, uno `{"event": "result", "status": ...}`:
 
 - `complete` (código 0): `total_frames`, `width`, `height`, `frames_written`, `outputs`, `objects`,
-  `selected_frame`, `source`, `settings`, `warnings`.
-- `review` (3): la selección no está clara; `reason` explica por qué. No se reintenta.
+  `selected_frame`, `source`, `settings`, `warnings`. Si se buscó un texto, también `points`.
+- `review` (3): la selección no está clara; `reason` explica por qué y `points` tiene lo encontrado. No se reintenta.
 - `error` (1): `reason`. Se reintenta `job_retries` veces.
 - `cancelled` (130).
 
 La salida de error de Sammie va a `sammie_queue.sammie.log`, junto a `log_file`.
+
+## Selección a mano
+
+`--select` abre una sola ventana para todos los planos:
+
+```text
+.venv/bin/python -m sammie.select_points -
+```
+
+El trabajo se describe al principio de `sammie/select_points.py`:
+
+```json
+{
+  "session_dir": "<staging>/session",
+  "language": "en",
+  "clips": [
+    {"input": "/videos/shot.mov", "name": "shot.mov", "reason": "Nothing was found",
+     "points": [], "settings": {"sam_model": "Large"}}
+  ]
+}
+```
+
+Cada plano da un mensaje `saved` con sus `points`, `skipped`, o `failed` con un `reason`, y la
+cola escribe cada selección en cuanto llega. No hay límite de tiempo.
 
 ## Lo que la cola comprueba
 

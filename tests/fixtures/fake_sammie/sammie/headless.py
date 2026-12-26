@@ -97,10 +97,14 @@ def main():
         finish(1, status="error", reason="Synthetic retryable failure")
 
     write_rgb_matte_png(Path(job["preview_path"]), 0)
-    if name == "nobody":
-        finish(3, status="review", reason="Nothing was found", warnings=[], objects=[])
+    points = job.get("points")
+    if (name.startswith(("nobody", "skip", "window-closed", "broken", "die"))) and not points:
+        found = [{"frame": 0, "object_id": 0, "positive": True, "x": 1, "y": 2}] if name == "nobody2" else []
+        finish(3, status="review", reason="Nothing was found", warnings=[], objects=[], points=found)
 
-    saved = source.suffix == ".sammie"
+    saved = source.suffix == ".sammie" or bool(points)
+    if job["selection"] is None and (name == "no-points" or not saved):
+        finish(3, status="review", reason="The input has no saved points", warnings=[], objects=[])
     result = {
         "status": "complete",
         "warnings": ["The number of objects changes"] if name == "crowd" else [],

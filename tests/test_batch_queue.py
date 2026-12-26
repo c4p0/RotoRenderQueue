@@ -1,4 +1,5 @@
 import ast
+import dataclasses
 import errno
 import json
 import logging
@@ -181,6 +182,186 @@ class ConfigAndDiscoveryTests(unittest.TestCase):
                 queue.discover_projects(queue.load_config(fixture.config_path))
 
 
+class ModesAndManualSelectionTests(unittest.TestCase):
+    def setUp(self):
+        self.logger = logging.getLogger("sammie_batch_queue.manual_tests")
+        self.logger.handlers.clear()
+        self.logger.addHandler(logging.NullHandler())
+        folder = tempfile.TemporaryDirectory(prefix="sammie-queue-manual-")
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        display = mock.patch.dict(os.environ, {"DISPLAY": ":99"})
+        display.start()
+        self.addCleanup(display.stop)
+
+    def fixture(self, *names, **data):
+        self.queue = QueueFixture(self.folder, project_names=names)
+        self.queue.data.update(data)
+        self.queue.write_config()
+        return self.queue
+
+    def batch(self, model=None, **options):
+        config = queue.load_config(self.queue.config_path, model)
+        return queue.BatchQueue(config, self.logger, threading.Event(), **options)
+
+    def counts(self, summary):
+        return summary.completed, summary.skipped, summary.failed, summary.review
+
+    def record(self, name):
+        return json.loads((self.queue.config_path.parent / "state.json").read_text())["projects"][name]
+
+    def test_mode_chooses_the_inputs(self):
+        fixture = self.fixture("both.mov", "both.sammie", "video.mov", "project.sammie")
+        for mode, expected in (
+            ("mixed", ["both.sammie", "project.sammie", "video.mov"]),
+            ("projects", ["both.sammie", "project.sammie"]),
+            ("auto", ["both.mov", "video.mov"]),
+        ):
+            fixture.data["mode"] = mode
+            fixture.write_config()
+            clips = queue.discover_projects(queue.load_config(fixture.config_path))
+            self.assertEqual([clip.identifier for clip in clips], expected)
+        for mode in ("other", ["auto"]):
+            fixture.data["mode"] = mode
+            fixture.write_config()
+            with self.assertRaisesRegex(queue.ConfigError, "mode must be"):
+                queue.load_config(fixture.config_path)
+
+    def test_projects_mode_needs_no_text_and_leaves_projects_without_points(self):
+        fixture = self.fixture("shot.sammie", "no-points.sammie", mode="projects")
+        del fixture.data["selection"], fixture.data["settings"]
+        fixture.write_config()
+        self.assertEqual(self.counts(self.batch().run()), (1, 0, 0, 1))
+        self.assertEqual(self.counts(self.batch().run()), (0, 1, 0, 1))
+
+    def test_a_project_without_points_is_searched_after_going_back_to_mixed(self):
+        fixture = self.fixture("shot.sammie", "no-points.sammie", mode="projects")
+        self.assertEqual(self.counts(self.batch().run()), (1, 0, 0, 1))
+        fixture.data["mode"] = "mixed"
+        fixture.write_config()
+        self.assertEqual(self.counts(self.batch().run()), (1, 1, 0, 0))
+
+    def test_finished_clips_are_remembered_after_trying_other_settings(self):
+        self.fixture("shot.mov")
+        self.assertEqual(self.counts(self.batch().run()), (1, 0, 0, 0))
+        for model in ("MatAnyone2", "MatAnyone"):
+            self.assertEqual(self.counts(self.batch(model).run()), (0, 0, 1, 0))
+        self.assertEqual(self.counts(self.batch().run()), (0, 1, 0, 0))
+
+    def test_a_replaced_output_is_not_taken_for_the_previous_one(self):
+        fixture = self.fixture("shot.mov")
+        self.batch().run()
+        shutil.rmtree(fixture.outputs / "shot")
+        self.assertEqual(self.counts(self.batch("MatAnyone2").run()), (1, 0, 0, 0))
+        self.assertEqual(self.counts(self.batch().run()), (0, 0, 1, 0))
+
+    def test_only_and_redo(self):
+        fixture = self.fixture("a/one.mov", "b/two.mov")
+        self.assertEqual(self.counts(self.batch(only=("a/*",)).run()), (1, 0, 0, 0))
+        self.assertEqual(self.counts(self.batch().run()), (1, 1, 0, 0))
+        (fixture.outputs / "a" / "one" / "report.txt").write_text("the first one")
+        self.assertEqual(self.counts(self.batch(redo=("a/*",)).run()), (1, 1, 0, 0))
+        reports = list((fixture.outputs / "replaced").rglob("report.txt"))
+        self.assertEqual([path.read_text() for path in reports], ["the first one"])
+        self.assertEqual(self.counts(self.batch("MatAnyone2", redo=("b/*",)).run()), (1, 0, 1, 0))
+        for options in ({"only": ("z*",)}, {"redo": ("z*",)}):
+            with self.assertRaisesRegex(queue.ConfigError, "No clip matches"):
+                self.batch(**options).run()
+
+    def test_alternative_texts(self):
+        fixture = self.fixture("shot.mov", selection={"text": ["person ", "dancer"]})
+        self.batch().run()
+        self.assertIn("person / dancer", (fixture.outputs / "shot" / "report.txt").read_text())
+        for text in ([], ["person", ""], ["person", 3]):
+            fixture.data["selection"] = {"text": text}
+            fixture.write_config()
+            with self.assertRaises(queue.ConfigError):
+                queue.load_config(fixture.config_path)
+
+    def test_the_doubtful_clips_are_selected_by_hand_and_rendered(self):
+        fixture = self.fixture("good.mov", "nobody2.mov", "skip.mov", "broken.mov", "window-closed.mov", language="es")
+        self.addCleanup(messages.set_language, "en")
+        before = {path: path.read_bytes() for path in fixture.projects.iterdir()}
+        self.assertEqual(self.batch().select(()), 3)
+        job = json.loads((fixture.sammie / "last_selection.json").read_text())
+        self.assertEqual(job["language"], "es")
+        self.assertEqual([clip["name"] for clip in job["clips"]],
+                         ["broken.mov", "nobody2.mov", "skip.mov", "window-closed.mov"])
+        self.assertEqual(job["clips"][1]["reason"], "Nothing was found")
+        self.assertEqual(len(job["clips"][1]["points"]), 1)
+        saved = json.loads((fixture.outputs / "selections" / "nobody2.mov.json").read_text())
+        self.assertEqual(len(saved["points"]), 2)
+        self.assertEqual({path: path.read_bytes() for path in fixture.projects.iterdir()}, before)
+        self.assertEqual(list((fixture.outputs / ".staging").iterdir()), [])
+
+        self.assertEqual(self.counts(self.batch().run()), (2, 0, 0, 3))
+        self.assertIn("a mano", (fixture.outputs / "nobody2" / "report.txt").read_text())
+        # The finished clips are not asked about again
+        self.batch().select(())
+        job = json.loads((fixture.sammie / "last_selection.json").read_text())
+        self.assertEqual(len(job["clips"]), 3)
+
+    def test_a_selection_is_not_used_if_the_input_changed(self):
+        fixture = self.fixture("nobody2.mov")
+        self.assertEqual(self.batch().select(()), 0)
+        (fixture.projects / "nobody2.mov").write_bytes(b"another take")
+        self.assertEqual(self.counts(self.batch().run()), (0, 0, 0, 1))
+        self.assertIn("Select it again", self.record("nobody2.mov")["error"])
+        self.assertEqual(self.batch().select(()), 0)
+        self.assertEqual(self.counts(self.batch().run()), (1, 0, 0, 0))
+
+        # The finished output stays in its place if it cannot be rendered again
+        (fixture.projects / "nobody2.mov").write_bytes(b"third take")
+        self.assertEqual(self.counts(self.batch(redo=("nobody2*",)).run()), (0, 0, 0, 1))
+        self.assertTrue((fixture.outputs / "nobody2" / "report.txt").exists())
+        self.assertFalse((fixture.outputs / "replaced").exists())
+
+        (fixture.outputs / "selections" / "nobody2.mov.json").write_text("{}")
+        with self.assertRaisesRegex(queue.QueueError, "cannot be read"):
+            self.batch().run()
+
+    def test_a_good_clip_can_be_selected_by_hand_with_a_pattern(self):
+        fixture = self.fixture("good.mov", "other.mov")
+        self.batch().run()
+        self.assertEqual(self.batch().select(("good*",)), 0)
+        self.assertTrue((fixture.outputs / "selections" / "good.mov.json").exists())
+        self.assertEqual(self.counts(self.batch().run()), (0, 1, 1, 0))
+        self.assertIn("--redo", self.record("good.mov")["error"])
+        self.assertEqual(self.counts(self.batch(redo=("good*",)).run()), (1, 1, 0, 0))
+
+    def test_what_was_saved_is_kept_if_the_window_dies(self):
+        fixture = self.fixture("a/nobody2.mov", "b/die.mov")
+        with self.assertRaises(queue.QueueError):
+            self.batch().select(())
+        self.assertTrue((fixture.outputs / "selections" / "a" / "nobody2.mov.json").exists())
+
+    def test_selecting_needs_a_display_and_a_sammie_that_can_do_it(self):
+        fixture = self.fixture("nobody.mov")
+        with mock.patch.dict(os.environ):
+            os.environ.pop("DISPLAY", None)
+            os.environ.pop("WAYLAND_DISPLAY", None)
+            with self.assertRaisesRegex(queue.QueueError, "no display"):
+                self.batch().select(())
+        (fixture.sammie / "sammie" / "select_points.py").unlink()
+        with self.assertRaisesRegex(queue.ConfigError, "select_points.py is missing"):
+            self.batch().select(())
+
+    def test_command_line(self):
+        fixture = self.fixture("good.mov", "nobody2.mov")
+        config = ["--config", str(fixture.config_path)]
+        for options in (["--preview", "--select"], ["--render"], ["--redo", "a", "--preview"],
+                        ["--redo", "a", "--select"]):
+            with self.assertRaises(SystemExit), mock.patch("sys.stderr"):
+                queue.parse_args(config + options)
+        done = subprocess.run(
+            [sys.executable, str(ROOT / "roto_render_queue" / "main.py"), *config, "--select", "--render"],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue((fixture.outputs / "nobody2" / "report.txt").exists())
+        self.assertTrue((fixture.outputs / "good" / "report.txt").exists())
+
+
 class LanguageTests(unittest.TestCase):
     def setUp(self):
         self.addCleanup(messages.set_language, "en")
@@ -282,7 +463,8 @@ class LanguageTests(unittest.TestCase):
                 "archivo_log": "queue.log",
             }
             fixture.write_config()
-            self.assertEqual(queue.load_config(fixture.config_path), new)
+            old = queue.load_config(fixture.config_path)
+            self.assertEqual(dataclasses.replace(old, language="en"), new)
             self.assertEqual(messages.tr("none"), "ninguno")
 
             del fixture.data["archivo_estado"]

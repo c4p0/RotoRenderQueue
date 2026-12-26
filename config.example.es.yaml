@@ -3,6 +3,13 @@
 
 language: es  # Idioma de los mensajes, informes y vista previa: en, es
 
+# Qué se usa de input_dir:
+#   mixed       Vídeos y proyectos .sammie
+#   projects    Solo proyectos .sammie, con sus puntos y ajustes guardados. Entonces no hacen
+#               falta selection ni settings.
+#   auto        Solo vídeos, seleccionados por texto
+mode: mixed
+
 # Carpeta con los vídeos y proyectos .sammie. Se recorre con sus subcarpetas y nunca se modifica.
 input_dir: "/ruta/absoluta/a/los-videos"
 # Mattes, informes y vista previa. No puede estar dentro de la anterior.
@@ -19,6 +26,7 @@ outputs: [combined]
 # Qué recortar en los vídeos, y en los .sammie que no tengan puntos guardados.
 selection:
   text: "person"         # En inglés. Varias cosas, separadas por comas: "person, dog"
+                         # O una lista para probar en orden: ["person", "dancer"]
   objects: all           # all, largest, o un número: los N con más puntuación
   expected: null         # Cuántos debe haber. Si hay otro número, el plano queda por revisar
   threshold: 0.35        # Puntuación mínima, de 0 a 1

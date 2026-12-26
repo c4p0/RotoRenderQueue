@@ -3,6 +3,13 @@
 
 language: en  # Language of the messages, reports and preview: en, es
 
+# What to use from input_dir:
+#   mixed       Videos and .sammie projects
+#   projects    Only .sammie projects, with their saved points and settings. The selection and
+#               settings below are then not needed.
+#   auto        Only videos, selected by text
+mode: mixed
+
 # Folder with the videos and .sammie projects. Subfolders are included and nothing in it is changed.
 input_dir: "/absolute/path/to/the-videos"
 # Mattes, reports and preview. It cannot be inside the previous one.
@@ -19,6 +26,7 @@ outputs: [combined]
 # What to select in the videos, and in .sammie projects without saved points.
 selection:
   text: "person"         # In English. Several things, separated by commas: "person, dog"
+                         # Or a list to try in order: ["person", "dancer"]
   objects: all           # all, largest, or a number: the N with the highest score
   expected: null         # How many there must be. With another number, the clip is left to review
   threshold: 0.35        # Lowest score, from 0 to 1

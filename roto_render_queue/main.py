@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -46,6 +47,12 @@ PROJECT_EXTENSION = ".sammie"
 OUTPUT_TYPE = "Matting-Matte"
 OUTPUTS = ("combined", "separate", "exr")
 SAMMIE_MODULE = "sammie.headless"
+SELECT_MODULE = "sammie.select_points"
+MODES = {  # Which inputs are used
+    "mixed": VIDEO_EXTENSIONS | {PROJECT_EXTENSION},
+    "projects": {PROJECT_EXTENSION},
+    "auto": VIDEO_EXTENSIONS,
+}
 LANGUAGES = ("en", "es")
 # Names in the first configurations, which were in Spanish
 OLD_KEYS = {
@@ -64,6 +71,8 @@ PREVIEW_DIR_NAME = "preview"
 REPORT_NAME = "report.txt"
 OLD_REPORT_NAME = "reporte.txt"  # Still accepted in outputs that are already finished
 STAGING_DIR_NAME = ".staging"
+SELECTIONS_DIR_NAME = "selections"
+REPLACED_DIR_NAME = "replaced"
 
 
 class QueueError(RuntimeError):
@@ -91,6 +100,8 @@ class ClipOverride:
 
 @dataclass(frozen=True)
 class QueueConfig:
+    language: str
+    mode: str
     base_dir: Path
     output_base: Path
     sammie_root: Path
@@ -116,6 +127,9 @@ class Project:
     selection: dict[str, object] = field(default_factory=dict)
     settings: dict[str, object] = field(default_factory=dict)
     outputs: tuple[str, ...] = ("combined",)
+    search: bool = True  # Search for the text if there are no points
+    points: tuple[dict[str, object], ...] | None = None  # Selected by hand with --select
+    points_input_hash: str | None = None
 
     @property
     def is_project(self) -> bool:
@@ -130,6 +144,9 @@ class Project:
             "tipo_salida": OUTPUT_TYPE,
             "salidas": self.outputs,
         }
+        if self.points is not None:  # The text does not matter then
+            payload["seleccion"] = None
+            payload["puntos"] = self.points
         encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
@@ -265,7 +282,11 @@ def _selection(value: object, name: str) -> dict[str, object]:
     _check_keys(data, set(), {"text", "objects", "expected", "threshold"}, name)
     result: dict[str, object] = {}
     if "text" in data:
-        result["text"] = _string(data, "text")
+        texts = data["text"]
+        if isinstance(texts, list) and texts and all(isinstance(text, str) and text.strip() for text in texts):
+            result["text"] = [text.strip() for text in texts]
+        else:
+            result["text"] = _string(data, "text")
     if "objects" in data:
         objects = data["objects"]
         if objects in ("all", "largest") or (
@@ -326,15 +347,21 @@ def load_config(config_path: Path, model_override: str | None = None) -> QueueCo
             )
         )
     data = _current_names(data, "configuration")
+    mode = data.get("mode", "mixed")
+    if not isinstance(mode, str) or mode not in MODES:
+        raise ConfigError(tr("mode must be one of: {names}", names=", ".join(MODES)))
+    # Saved projects already have their points and settings
+    for_videos = {"selection", "settings"}
     _check_keys(
         data,
-        {"input_dir", "output_dir", "sammie_path", "selection", "settings"},
-        {"language", "outputs", "exceptions", "exclude", "job_retries", "stall_timeout",
+        {"input_dir", "output_dir", "sammie_path"} | (set() if mode == "projects" else for_videos),
+        for_videos | {"language", "mode", "outputs", "exceptions", "exclude", "job_retries", "stall_timeout",
          "state_file", "log_file"},
         "configuration",
     )
     data = {
-        "outputs": ["combined"], "exceptions": [], "exclude": [], "job_retries": 1, "stall_timeout": 1800,
+        "selection": {}, "settings": {}, "outputs": ["combined"], "exceptions": [], "exclude": [],
+        "job_retries": 1, "stall_timeout": 1800,
         "state_file": "estado_cola.json" if old_names else "queue_state.json",
         "log_file": "cola_sammie.log" if old_names else "sammie_queue.log",
         **data,
@@ -369,7 +396,7 @@ def load_config(config_path: Path, model_override: str | None = None) -> QueueCo
             _mapping(item.get("settings", {}), f"{name}.settings"),
         ))
     selection = _selection(data["selection"], "selection")
-    if "text" not in selection:
+    if "text" not in selection and mode != "projects":
         raise ConfigError(tr("selection.text is required"))
 
     outputs = _text_list(data["outputs"], "outputs")
@@ -382,6 +409,8 @@ def load_config(config_path: Path, model_override: str | None = None) -> QueueCo
     if state_file == log_file:
         raise ConfigError(tr("state_file and log_file must be different"))
     return QueueConfig(
+        language=str(language),
+        mode=mode,
         base_dir=base_dir,
         output_base=output_base,
         sammie_root=sammie_root,
@@ -432,15 +461,35 @@ def _clip_options(
     return selection, settings
 
 
+def _matches(identifier: str, patterns: tuple[str, ...]) -> bool:
+    return any(fnmatch.fnmatchcase(identifier, pattern) for pattern in patterns)
+
+
+def selection_path(config: QueueConfig, identifier: str) -> Path:
+    return config.output_base / SELECTIONS_DIR_NAME / f"{identifier}.json"
+
+
+def load_selection(path: Path) -> tuple[tuple[dict[str, object], ...] | None, str | None]:
+    """Points selected by hand for a clip, and the hash of the input they were made for."""
+    if not path.exists():
+        return None, None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        points, input_hash = data["points"], data["input_sha256"]
+        if not isinstance(points, list) or not points or not isinstance(input_hash, str):
+            raise ValueError("points")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise QueueError(tr("The saved selection {path} cannot be read: {error}", path=path, error=exc)) from exc
+    return tuple(points), input_hash
+
+
 def discover_projects(config: QueueConfig) -> list[Project]:
     candidates: dict[str, Path] = {}
     for candidate in config.base_dir.rglob("*"):
-        if candidate.suffix.lower() not in VIDEO_EXTENSIONS | {PROJECT_EXTENSION}:
+        if candidate.suffix.lower() not in MODES[config.mode]:
             continue
         identifier = candidate.relative_to(config.base_dir).as_posix()
-        if candidate.name.startswith(".") or any(
-            fnmatch.fnmatchcase(identifier, pattern) for pattern in config.exclude
-        ):
+        if candidate.name.startswith(".") or _matches(identifier, config.exclude):
             continue
         if candidate.is_symlink():
             raise QueueError(tr("Symlink inputs are not allowed: {path}", path=candidate))
@@ -457,7 +506,9 @@ def discover_projects(config: QueueConfig) -> list[Project]:
         is_project = candidate.suffix.lower() == PROJECT_EXTENSION
         if not is_project and relative_output in saved:
             continue
-        if relative_output.parts[0] in {PREVIEW_DIR_NAME, STAGING_DIR_NAME}:
+        if relative_output.parts[0] in {
+            PREVIEW_DIR_NAME, STAGING_DIR_NAME, SELECTIONS_DIR_NAME, REPLACED_DIR_NAME
+        }:
             raise QueueError(tr("Name reserved for the queue, rename the input: {clip}", clip=identifier))
         if relative_output in outputs:
             raise QueueError(
@@ -470,7 +521,8 @@ def discover_projects(config: QueueConfig) -> list[Project]:
         selection, settings = _clip_options(config, identifier, is_project)
         projects.append(Project(
             identifier, candidate.resolve(strict=True), config.output_base / relative_output,
-            selection, settings, config.outputs,
+            selection, settings, config.outputs, config.mode != "projects",
+            *load_selection(selection_path(config, identifier)),
         ))
     for relative_output, identifier in outputs.items():
         for parent in relative_output.parents:
@@ -658,7 +710,18 @@ class StateStore:
             existing.get("project_hash") != project_hash
             or existing.get("config_hash") != project.fingerprint()
         ):
+            # A finished output is still there while nothing else is rendered, so remember its record
+            finished = existing if existing.get("status") == "completed" else existing.get("previous")
+            if (
+                isinstance(finished, dict)
+                and finished.get("project_hash") == project_hash
+                and finished.get("config_hash") == project.fingerprint()
+            ):
+                self.projects[project.identifier] = finished
+                self.save()
+                return finished
             existing = {
+                "previous": finished,
                 "status": "pending",
                 "attempts": 0,
                 "project_path": str(project.path),
@@ -739,6 +802,8 @@ class StateStore:
             finished_at=None,
             error=None,
             last_run_id=run_id,
+            previous=None,
+            search=project.search,
             **run_values,
         )
         return attempts
@@ -806,8 +871,8 @@ class SammieRunner:
             f"{config.log_file.stem}.sammie{config.log_file.suffix or '.log'}"
         )
 
-    def _command(self, *options: str) -> list[str]:
-        return [str(self.config.python), "-m", SAMMIE_MODULE, "-", *options]
+    def _command(self, *options: str, module: str = SAMMIE_MODULE) -> list[str]:
+        return [str(self.config.python), "-m", module, "-", *options]
 
     def check(self, job: dict[str, object]) -> str | None:
         """Check a job without running it. Returns the reason if it is not valid."""
@@ -827,19 +892,58 @@ class SammieRunner:
 
     def run(self, job: dict[str, object], stop_event: threading.Event) -> dict[str, object]:
         """Run the job and return its result, whatever its status."""
+        return self._run(
+            self._command("--cancel-on-eof"), job, stop_event, str(job["input"]),
+            self.config.stall_timeout, self._log_progress(),
+        )
+
+    def select(
+        self,
+        job: dict[str, object],
+        stop_event: threading.Event,
+        on_message: Callable[[dict[str, object]], None],
+    ) -> dict[str, object]:
+        """Open the window to select clips by hand, for as long as the person needs."""
+        return self._run(
+            self._command(module=SELECT_MODULE), job, stop_event, tr("the manual selection"),
+            math.inf, on_message,
+        )
+
+    def _log_progress(self) -> Callable[[dict[str, object]], None]:
+        last_logged: tuple[object, int] | None = None
+
+        def log(message: dict[str, object]) -> None:
+            nonlocal last_logged
+            stage, percent = message.get("stage"), message.get("percent")
+            step = (stage, percent // 10 if isinstance(percent, int) else 0)
+            if step != last_logged:
+                last_logged = step
+                self.logger.info("%s %s%%", stage, percent)
+
+        return log
+
+    def _run(
+        self,
+        command: list[str],
+        job: dict[str, object],
+        stop_event: threading.Event,
+        name: str,
+        stall_timeout: float,
+        on_message: Callable[[dict[str, object]], None],
+    ) -> dict[str, object]:
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         with self.log_path.open("ab", buffering=0) as log:
-            log.write(f"\n===== {_now()} {job['input']}\n".encode("utf-8"))
+            log.write(f"\n===== {_now()} {name}\n".encode("utf-8"))
             try:
                 process = subprocess.Popen(
-                    self._command("--cancel-on-eof"), cwd=self.config.sammie_root,
+                    command, cwd=self.config.sammie_root,
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
                     start_new_session=True,
                 )
             except OSError as exc:
                 raise QueueError(tr("Sammie could not be started: {error}", error=exc)) from exc
             try:
-                return self._follow(process, job, stop_event)
+                return self._follow(process, job, stop_event, name, stall_timeout, on_message)
             finally:
                 self._stop(process)
                 for stream in (process.stdin, process.stdout):
@@ -853,6 +957,9 @@ class SammieRunner:
         process: subprocess.Popen[bytes],
         job: dict[str, object],
         stop_event: threading.Event,
+        name: str,
+        stall_timeout: float,
+        on_message: Callable[[dict[str, object]], None],
     ) -> dict[str, object]:
         lines: queues.Queue[bytes | None] = queues.Queue()
 
@@ -870,18 +977,17 @@ class SammieRunner:
             raise QueueError(tr("Sammie ended before receiving the job: {error}", error=exc)) from exc
 
         last_message = time.monotonic()
-        last_logged: tuple[object, int] | None = None
         while True:
             if stop_event.is_set():
-                raise InterruptedRun(tr("Interrupted while processing {path}", path=job["input"]))
+                raise InterruptedRun(tr("Interrupted while processing {path}", path=name))
             try:
                 line = lines.get(timeout=0.2)
             except queues.Empty:
-                if time.monotonic() - last_message > self.config.stall_timeout:
+                if time.monotonic() - last_message > stall_timeout:
                     raise QueueError(
                         tr(
                             "Sammie has made no progress for {seconds:g}s; stopping it",
-                            seconds=self.config.stall_timeout,
+                            seconds=stall_timeout,
                         )
                     )
                 continue
@@ -899,11 +1005,7 @@ class SammieRunner:
                 raise QueueError(tr("Invalid message from Sammie: {line!r}", line=line[:200])) from exc
             if message.get("event") == "result":
                 return message
-            stage, percent = message.get("stage"), message.get("percent")
-            step = (stage, percent // 10 if isinstance(percent, int) else 0)
-            if step != last_logged:
-                last_logged = step
-                self.logger.info("%s %s%%", stage, percent)
+            on_message(message)
 
     def _stop(self, process: subprocess.Popen[bytes]) -> None:
         """Wait for it to end; if it does not, cancel it and finally kill the group."""
@@ -1175,6 +1277,11 @@ def _objects_text(objects: object) -> str:
     return ", ".join(names) or tr("none")
 
 
+def _text_searched(project: Project, result: dict[str, object]) -> str:
+    text = result.get("text") or project.selection.get("text")
+    return " / ".join(text) if isinstance(text, list) else str(text)
+
+
 def write_report(
     folder: Path,
     project: Project,
@@ -1188,8 +1295,9 @@ def write_report(
         tr("Sammie queue report"),
         tr("Input: {path}", path=project.path),
         tr("Input SHA-256: {hash}", hash=project_hash),
-        tr("Selected by saved points") if result.get("source") == "points"
-        else tr("Selected by text: {text}", text=project.selection.get("text")),
+        tr("Selected by hand") if project.points is not None
+        else tr("Selected by saved points") if result.get("source") == "points"
+        else tr("Selected by text: {text}", text=_text_searched(project, result)),
         tr("Objects in frame {frame}: {objects}",
            frame=result.get("selected_frame", "n/a"), objects=_objects_text(result.get("objects"))),
         tr("Settings: {settings}", settings=settings_text),
@@ -1214,7 +1322,11 @@ def write_preview_page(folder: Path, entries: list[dict[str, object]]) -> Path:
         notes = [str(text) for text in [entry.get("reason"), *(entry.get("warnings") or [])] if text]
         image = entry.get("image")
         label = tr("With warnings") if status == "complete" and entry.get("warnings") else labels[status]
-        source = tr("Saved points") if entry.get("source") == "points" else tr("Text: {text}", text=entry.get("text"))
+        source = (
+            tr("Selected by hand") if entry.get("by_hand")
+            else tr("Saved points") if entry.get("source") == "points"
+            else tr("Text: {text}", text=entry["text"]) if entry.get("text") else tr("No points")
+        )
         cards.append(
             f'<article class="{status}">'
             + (f'<img src="{quote(str(image))}" alt="" loading="lazy">' if image
@@ -1413,7 +1525,11 @@ class BatchQueue:
         config: QueueConfig,
         logger: logging.Logger,
         stop_event: threading.Event,
+        only: tuple[str, ...] = (),
+        redo: tuple[str, ...] = (),
     ):
+        self.only = only
+        self.redo = redo
         self.config = config
         self.logger = logger
         self.stop_event = stop_event
@@ -1455,15 +1571,29 @@ class BatchQueue:
         return {
             "input": str(project.path),
             "session_dir": str(session_dir),
-            "selection": project.selection,
+            "selection": project.selection if project.search and project.points is None else None,
             "settings": project.settings,
+            **({"points": list(project.points)} if project.points is not None else {}),
         }
+
+    def _discover(self) -> list[Project]:
+        projects = discover_projects(self.config)
+        return self._matching(projects, self.only) if self.only else projects
+
+    @staticmethod
+    def _matching(projects: list[Project], patterns: tuple[str, ...]) -> list[Project]:
+        for pattern in patterns:
+            if not any(_matches(project.identifier, (pattern,)) for project in projects):
+                raise ConfigError(tr("No clip matches {pattern}", pattern=pattern))
+        return [project for project in projects if _matches(project.identifier, patterns)]
 
     def _check_jobs(self, projects: list[Project]) -> None:
         """Find at the start the configuration errors that would make clips fail."""
         checked = set()
         for project in projects:
-            key = (project.is_project, project.fingerprint())
+            key = json.dumps(
+                [project.is_project, project.points is None, project.selection, project.settings], sort_keys=True
+            )
             if key in checked:
                 continue
             checked.add(key)
@@ -1521,7 +1651,9 @@ class BatchQueue:
             and record.get("config_hash") == project.fingerprint()
         )
         if not project.output_dir.exists():
-            return "review" if current and record.get("status") == "review" else "process"
+            # Without a search, a project without points is left for review whatever the text is
+            same_search = record.get("search", True) == project.search
+            return "review" if current and same_search and record.get("status") == "review" else "process"
         if not current or expected_frames < 1 or expected_width < 1 or expected_height < 1:
             self.state.update(
                 project,
@@ -1529,7 +1661,7 @@ class BatchQueue:
                 error=(
                     tr(
                         "There is already an output from another version or with other settings in {path}; "
-                        "move or delete it to render again",
+                        "use --redo to render it again",
                         path=project.output_dir,
                     )
                 ),
@@ -1736,57 +1868,162 @@ class BatchQueue:
         """Only select, without rendering or touching the state. Returns the page and the clips to look at."""
         try:
             self._clean_staging()
-            projects = discover_projects(self.config)
+            projects = self._discover()
             self._check_jobs(projects)
-            entries = []
-            for index, project in enumerate(projects, start=1):
-                self._check_interrupted(tr("the preview"))
-                self.logger.info(tr("Preview %d/%d: %s"), index, len(projects), project.identifier)
-                image = self._preview_path(project)
-                image.parent.mkdir(parents=True, exist_ok=True)
-                image.unlink(missing_ok=True)
-                session = self.staging_base / uuid.uuid4().hex
-                try:
-                    result = self.runner.run({
-                        **self._job(project, session), "detect_only": True, "preview_path": str(image),
-                    }, self.stop_event)
-                except InterruptedRun:
-                    raise
-                except QueueError as exc:
-                    result = {"status": "error", "reason": str(exc)}
-                finally:
-                    self._cleanup_attempt(session)
-                if result.get("status") not in ("complete", "review"):
-                    result["status"] = "error"
-                self.logger.info(
-                    "%s: %s %s", project.identifier, result["status"],
-                    "; ".join([
-                        str(result.get("reason") or _objects_text(result.get("objects"))),
-                        *(result.get("warnings") or []),
-                    ]),
-                )
-                entries.append({
-                    **result,
-                    "identifier": project.identifier,
-                    "text": project.selection.get("text"),
-                    "image": image.relative_to(self.preview_base) if image.exists() else None,
-                })
-                # After each clip, so it can be looked at while it advances
-                write_preview_page(self.preview_base, entries)
-            page = write_preview_page(self.preview_base, entries)
-            return page, sum(entry["status"] != "complete" for entry in entries)
+            entries = self._preview_projects(projects)
+            return self.preview_base / "index.html", sum(entry["status"] != "complete" for entry in entries)
         finally:
             self.process_lock.release()
 
+    def _preview_projects(self, projects: list[Project]) -> list[dict[str, object]]:
+        """Make the selection of the clips, and the page that shows it."""
+        entries: list[dict[str, object]] = []
+        write_preview_page(self.preview_base, entries)
+        for index, project in enumerate(projects, start=1):
+            self._check_interrupted(tr("the preview"))
+            self.logger.info(tr("Preview %d/%d: %s"), index, len(projects), project.identifier)
+            image = self._preview_path(project)
+            image.parent.mkdir(parents=True, exist_ok=True)
+            image.unlink(missing_ok=True)
+            session = self.staging_base / uuid.uuid4().hex
+            try:
+                if self._outdated_points(project):
+                    raise ReviewNeeded(tr("The input changed after selecting it by hand. Select it again"))
+                result = self.runner.run({
+                    **self._job(project, session), "detect_only": True, "preview_path": str(image),
+                }, self.stop_event)
+            except InterruptedRun:
+                raise
+            except QueueError as exc:
+                result = {"status": "review" if isinstance(exc, ReviewNeeded) else "error", "reason": str(exc)}
+            finally:
+                self._cleanup_attempt(session)
+            if result.get("status") not in ("complete", "review"):
+                result["status"] = "error"
+            self.logger.info(
+                "%s: %s %s", project.identifier, result["status"],
+                "; ".join([
+                    str(result.get("reason") or _objects_text(result.get("objects"))),
+                    *(result.get("warnings") or []),
+                ]),
+            )
+            entries.append({
+                **result,
+                "identifier": project.identifier,
+                "text": _text_searched(project, result) if project.search else None,
+                "by_hand": project.points is not None,
+                "image": image.relative_to(self.preview_base) if image.exists() else None,
+            })
+            # After each clip, so it can be looked at while it advances
+            write_preview_page(self.preview_base, entries)
+        return entries
+
+    def _outdated_points(self, project: Project, input_hash: str | None = None) -> bool:
+        """Whether the input is not the one that the points were selected on."""
+        if project.points is None:
+            return False
+        return (input_hash or hash_file(project.path, self.stop_event)) != project.points_input_hash
+
+    def select(self, patterns: tuple[str, ...]) -> int:
+        """
+        Open Sammie to select by hand the clips that match the patterns or, without patterns, the
+        ones that need a review and are not rendered yet. Returns how many still need a look.
+        """
+        try:
+            if not (self.config.sammie_root / "sammie" / "select_points.py").is_file():
+                raise ConfigError(tr("This Sammie cannot select clips by hand: sammie/select_points.py is missing"))
+            if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+                raise QueueError(tr("Selecting by hand needs a desktop, and there is no display here"))
+            self._clean_staging()
+            projects = self._discover()
+            if patterns:
+                projects = self._matching(projects, patterns)
+            else:
+                projects = [project for project in projects if not project.output_dir.exists()]
+            self._check_jobs(projects)
+            entries = self._preview_projects(projects)
+            chosen = [
+                (project, entry) for project, entry in zip(projects, entries)
+                if entry["status"] == "review" or (patterns and entry["status"] == "complete")
+            ]
+            if chosen:
+                self._select_by_hand(chosen)
+                write_preview_page(self.preview_base, entries)
+            else:
+                self.logger.info(tr("There are no clips to select by hand"))
+            return sum(entry["status"] != "complete" for entry in entries)
+        finally:
+            self.process_lock.release()
+
+    def _select_by_hand(self, chosen: list[tuple[Project, dict[str, object]]]) -> None:
+        # Before the window opens, so an input that changes meanwhile is noticed
+        hashes = [hash_file(project.path, self.stop_event) for project, _ in chosen]
+
+        def on_message(message: dict[str, object]) -> None:
+            event, index = message.get("event"), message.get("index")
+            if not isinstance(index, int) or not 0 <= index < len(chosen):
+                raise QueueError(tr("Invalid message from Sammie: {line!r}", line=str(message)[:200]))
+            project, entry = chosen[index]
+            if event == "saved":
+                path = selection_path(self.config, project.identifier)
+                content = {"input_sha256": hashes[index], "saved_at": _now(), "points": message.get("points")}
+                _atomic_write(path, (json.dumps(content, ensure_ascii=False, indent=1) + "\n").encode("utf-8"))
+                # The image is from before
+                entry.update(status="complete", reason=None, warnings=[], by_hand=True, image=None,
+                             objects=[{"id": i} for i in sorted({p["object_id"] for p in message["points"]})],
+                             selected_frame=min(p["frame"] for p in message["points"]))
+                self.logger.info(tr("Selection saved=%s: %s"), project.identifier, path)
+            elif event == "failed":
+                entry.update(status="error", reason=message.get("reason"))
+                self.logger.error(tr("Sammie could not open=%s: %s"), project.identifier, message.get("reason"))
+            else:
+                self.logger.info(tr("Not selected=%s"), project.identifier)
+
+        self.logger.info(tr("Opening Sammie. Clips to select by hand: %d"), len(chosen))
+        session = self.staging_base / uuid.uuid4().hex
+        try:
+            result = self.runner.select({
+                "session_dir": str(session),
+                "language": self.config.language,
+                "clips": [
+                    {
+                        "input": str(project.path),
+                        "name": project.identifier,
+                        "reason": entry.get("reason"),
+                        "points": list(project.points or entry.get("points") or []),
+                        "settings": project.settings,
+                    }
+                    for project, entry in chosen
+                ],
+            }, self.stop_event, on_message)
+        finally:
+            self._cleanup_attempt(session)
+        if result.get("status") != "complete":
+            raise QueueError(f"Sammie: {result.get('reason') or result.get('status')}")
+
+    def _set_aside(self, project: Project, folder: Path) -> None:
+        """Move an output that will be rendered again, without deleting it."""
+        if not project.output_dir.exists():
+            return
+        target = folder / project.output_dir.relative_to(self.config.output_base)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.rename(project.output_dir, target)
+        except OSError as exc:
+            raise QueueError(tr("{path} could not be set aside: {error}", path=project.output_dir, error=exc)) from exc
+        self.logger.info(tr("Previous output set aside=%s: %s"), project.identifier, target)
+
     def _run_locked(self) -> RunSummary:
         self._clean_staging()
-        projects = discover_projects(self.config)
+        projects = self._discover()
         self.discovered_ids = {project.identifier for project in projects}
         self.logger.info(tr("Scan complete: %d clips"), len(projects))
         if not projects:
             self.logger.warning(tr("No videos or .sammie projects were found"))
             return RunSummary(0, 0, 0, 0)
         self._check_jobs(projects)
+        redo = self._matching(projects, self.redo) if self.redo else []
+        replaced = self.config.output_base / REPLACED_DIR_NAME / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
 
         pending: list[tuple[Project, str]] = []
         skipped = 0
@@ -1795,7 +2032,17 @@ class BatchQueue:
         for project in projects:
             project_hash = hash_file(project.path, self.stop_event)
             record = self.state.prepare(project, project_hash)
-            outcome = self._recover_or_skip(project, record, project_hash)
+            if self._outdated_points(project, project_hash) and (project in redo or not project.output_dir.exists()):
+                self.state.update(
+                    project, status="review", finished_at=_now(),
+                    error=tr("The input changed after selecting it by hand. Select it again"),
+                )
+                outcome = "review"
+            elif project in redo:
+                self._set_aside(project, replaced)
+                outcome = "process"
+            else:
+                outcome = self._recover_or_skip(project, record, project_hash)
             if outcome == "process":
                 pending.append((project, project_hash))
             elif outcome == "skipped":
@@ -1857,7 +2104,27 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--preview", action="store_true",
         help="Only select the objects of each clip and create a page to check them, without rendering",
     )
-    return parser.parse_args(argv)
+    parser.add_argument(
+        "--select", nargs="*", metavar="PATTERN",
+        help="Open Sammie to select by hand the clips that need a review, or the ones that match, "
+             "such as \"scene_03/*\"",
+    )
+    parser.add_argument("--render", action="store_true", help="Render after --select")
+    parser.add_argument(
+        "--only", nargs="+", default=[], metavar="PATTERN", help="Use only the clips that match",
+    )
+    parser.add_argument(
+        "--redo", nargs="+", default=[], metavar="PATTERN",
+        help="Render again the clips that match. The previous output is moved to replaced/",
+    )
+    args = parser.parse_args(argv)
+    if args.preview and args.select is not None:
+        parser.error("--preview and --select cannot be used together")
+    if args.render and args.select is None:
+        parser.error("--render is only for --select")
+    if args.redo and (args.preview or (args.select is not None and not args.render)):
+        parser.error("--redo is only for rendering")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1878,7 +2145,13 @@ def main(argv: list[str] | None = None) -> int:
     previous_sigint = signal.signal(signal.SIGINT, request_stop)
     previous_sigterm = signal.signal(signal.SIGTERM, request_stop)
     try:
-        batch = BatchQueue(config, logger, stop_event)
+        batch = BatchQueue(config, logger, stop_event, tuple(args.only), tuple(args.redo))
+        if args.select is not None:
+            pending = batch.select(tuple(args.select))
+            logger.info(tr("Manual selection finished. Clips still to look at: %d"), pending)
+            if not args.render:
+                return 3 if pending else 0
+            batch = BatchQueue(config, logger, stop_event, tuple(args.only), tuple(args.redo))
         if args.preview:
             page, pending = batch.preview()
             logger.info(tr("Preview ready, %d clips to look at: %s"), pending, page)

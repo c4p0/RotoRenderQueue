@@ -115,8 +115,8 @@ SPANISH = {
     "Cleaning interrupted staging: %s": "Limpiando staging interrumpido: %s",
     "Attempt to clean outside staging: {path}": "Intento de limpieza fuera de staging: {path}",
     "The staging of attempt %s could not be cleaned: %s": "No se pudo limpiar staging de intento %s: %s",
-    "There is already an output from another version or with other settings in {path}; move or delete it to render again":
-        "Ya hay una salida de otra versión o con otros ajustes en {path}; muévala o bórrela para volver a renderizar",
+    "There is already an output from another version or with other settings in {path}; use --redo to render it again":
+        "Ya hay una salida de otra versión o con otros ajustes en {path}; use --redo para volver a renderizar",
     "Invalid final output, it will not be overwritten: {error}":
         "Salida final inválida y no se sobrescribirá: {error}",
     "Project=%s attempt=%d": "Proyecto=%s intento=%d",
@@ -205,6 +205,28 @@ SPANISH = {
     "| Project | State | Processed | Reused | Available | Bytes | Processing | Warnings |":
         "| Proyecto | Estado | Procesados | Reutilizados | Disponibles | Bytes | Procesamiento | Avisos |",
     "Final message:": "Mensaje final:",
+    "mode must be one of: {names}": "mode debe ser uno de: {names}",
+    "The saved selection {path} cannot be read: {error}":
+        "No se puede leer la selección guardada {path}: {error}",
+    "the manual selection": "la selección manual",
+    "Selected by hand": "Selección a mano",
+    "No points": "Sin puntos",
+    "No clip matches {pattern}": "Ningún plano coincide con {pattern}",
+    "The input changed after selecting it by hand. Select it again":
+        "La entrada cambió después de seleccionarla a mano. Vuelva a seleccionarla",
+    "This Sammie cannot select clips by hand: sammie/select_points.py is missing":
+        "Este Sammie no permite seleccionar a mano: falta sammie/select_points.py",
+    "Selecting by hand needs a desktop, and there is no display here":
+        "Seleccionar a mano necesita un escritorio, y aquí no hay pantalla",
+    "There are no clips to select by hand": "No hay planos que seleccionar a mano",
+    "Selection saved=%s: %s": "Selección guardada=%s: %s",
+    "Sammie could not open=%s: %s": "Sammie no pudo abrir=%s: %s",
+    "Not selected=%s": "Sin seleccionar=%s",
+    "Opening Sammie. Clips to select by hand: %d": "Abriendo Sammie. Planos para seleccionar a mano: %d",
+    "{path} could not be set aside: {error}": "No se pudo apartar {path}: {error}",
+    "Previous output set aside=%s: %s": "Salida anterior apartada=%s: %s",
+    "Manual selection finished. Clips still to look at: %d":
+        "Selección manual terminada. Planos por mirar: %d",
 }
 
 _spanish = False
