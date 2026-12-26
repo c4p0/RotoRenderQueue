@@ -1,62 +1,53 @@
-# Samosa API notes / Notas de API de Samosa
+# Contrato con Sammie / Contract with Sammie
 
-The queue is a client of the local headless Samosa service. It does not
-implement tracking or matting itself, and it never exposes the service beyond
-the configured loopback address.
+La cola ejecuta un proceso por plano, en la carpeta de Sammie y con su Python:
 
-La cola es un cliente del servicio headless local de Samosa. No implementa el
-tracking ni el matting, y nunca expone el servicio fuera de la dirección
-loopback configurada.
+```text
+.venv/bin/python -m sammie.headless - --cancel-on-eof
+```
 
-## Lifecycle / Ciclo de vida
+The queue runs one process per clip. The full description of the job is at the start of
+`sammie/headless.py` in Sammie-Roto-2.
 
-For every `.sammie` project, the request order is:
+## Trabajo / Job
 
-1. `GET /health`
-2. `POST /api/project/load` with `{"path": "/absolute/project.sammie"}`
-3. `POST /api/settings` with `{"matany_model": "VideoMaMa"}` (or the selected model)
-4. `POST /api/propagate`
-5. Poll `GET /api/job?id=...` until completion
-6. `POST /api/matting`
-7. Poll `GET /api/job?id=...` until completion
-8. `POST /api/export`
-9. Poll `GET /api/job?id=...` until completion
-
-Para cada proyecto `.sammie`, el orden de peticiones es el anterior. La cola
-exige que `/health` confirme el repositorio Sammie esperado, CUDA y
-`mock=false`; una respuesta HTTP aislada no basta.
-
-## Export contract / Contrato de exportación
+Una línea JSON por la entrada estándar, que queda abierta. Si la cola muere, la entrada se
+cierra y Sammie cancela el trabajo.
 
 ```json
 {
-  "output_type": "Matting-Matte",
-  "format": "png",
-  "object_id": -1,
-  "output_dir": "<attempt staging directory>",
-  "name": "<output directory name>"
+  "input": "/videos/plano.mov",
+  "session_dir": "<staging>/session",
+  "output_dir": "<staging>/output",
+  "output_name": "plano",
+  "outputs": ["combined", "separate", "exr"],
+  "preview_path": "<salidas>/vista_previa/plano.mov.jpg",
+  "selection": {"text": "person", "objects": "all", "expected": 1, "threshold": 0.35},
+  "settings": {"sam_model": "Large", "grow": 18, "matany_model": "VideoMaMa"}
 }
 ```
 
-The API must return `result.sequence=true`, an absolute `folder` inside the
-attempt staging directory, an absolute first-frame `path` in that folder, and
-`frame_count` equal to the loaded project's `total_frames`. The queue validates
-the complete contiguous PNG sequence as RGB `uint8` with equal channels and
-the expected dimensions before promotion.
+`--preview` añade `"detect_only": true` y no envía las claves de salida. Antes de empezar,
+la cola valida cada combinación de ajustes con `--check`, que no carga modelos.
 
-La respuesta debe devolver `result.sequence=true`, un `folder` absoluto dentro
-del staging del intento, el `path` absoluto del primer frame y un `frame_count`
-igual a `total_frames`. La cola valida la secuencia PNG contigua completa como
-RGB `uint8`, canales iguales y dimensiones esperadas antes de promocionarla.
+## Mensajes / Messages
 
-## Process ownership / Propiedad del proceso
+Una línea JSON por mensaje en la salida estándar: `{"event": "progress", "stage", "percent"}`
+y, al final, uno `{"event": "result", "status": ...}`:
 
-The queue starts Samosa with the configured Sammie Python, `--repo`,
-`SAMMIE_REPO`, an isolated `SAMOSA_SESSION_ROOT`, a parent PID and a client
-token. It only calls `/shutdown` on that child. On cancellation it calls
-`/api/job/cancel`, then escalates to `/shutdown`, `SIGTERM`, and `SIGKILL` within
-bounded timeouts. A second queue instance is rejected by the state lock.
+- `complete` (código 0): `total_frames`, `width`, `height`, `frames_written`, `outputs`, `objects`,
+  `selected_frame`, `source`, `settings`, `warnings`.
+- `review` (3): la selección no está clara; `reason` explica por qué. No se reintenta.
+- `error` (1): `reason`. Se reintenta `reintentos_trabajo` veces.
+- `cancelled` (130).
 
-La cola solo apaga el hijo que ella misma inició. En una interrupción solicita
-cancelación, escala de forma acotada y devuelve código `130`; no reutiliza ni
-mata un servidor preexistente que ocupe el puerto.
+La salida de error de Sammie va a `cola_sammie.sammie.log`, junto a `archivo_log`.
+
+## Lo que la cola comprueba / What the queue verifies
+
+- Que estén las carpetas de las salidas pedidas y ninguna más.
+- Frames, dimensiones y nombres contra el resultado, y que sean mattes con `R=G=B`: PNG
+  `uint8`, o EXR con valores de 0 a 1. De los EXR solo se leen los canales RGB.
+- Que la entrada no haya cambiado durante el render (SHA-256).
+- Que Sammie no pase más de `tiempo_sin_progreso` segundos en silencio. Al cancelar envía
+  SIGTERM, espera 20 segundos y termina con SIGKILL a todo el grupo de procesos.

@@ -2,7 +2,7 @@ import errno
 import json
 import logging
 import os
-import socket
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -20,13 +20,7 @@ from roto_render_queue import main as queue
 
 
 ROOT = Path(__file__).resolve().parents[1]
-FAKE_SERVICE = ROOT / "tests" / "fixtures" / "fake_samosa_service.py"
-
-
-def free_port():
-    with socket.socket() as handle:
-        handle.bind(("127.0.0.1", 0))
-        return handle.getsockname()[1]
+FAKE_SAMMIE = ROOT / "tests" / "fixtures" / "fake_sammie"
 
 
 def write_png(
@@ -59,8 +53,9 @@ class QueueFixture:
         self.sammie = root / "stable-sammie"
         self.config_path = root / "configuration" / "config.yaml"
         self.projects.mkdir(parents=True)
-        (self.sammie / "venv" / "bin").mkdir(parents=True)
-        os.symlink(sys.executable, self.sammie / "venv" / "bin" / "python")
+        shutil.copytree(FAKE_SAMMIE, self.sammie)
+        (self.sammie / ".venv" / "bin").mkdir(parents=True)
+        os.symlink(sys.executable, self.sammie / ".venv" / "bin" / "python")
         for name in project_names:
             project = self.projects / name
             project.parent.mkdir(parents=True, exist_ok=True)
@@ -69,18 +64,10 @@ class QueueFixture:
         self.data = {
             "directorio_base": str(self.projects),
             "directorio_salida_base": str(self.outputs),
-            "modelo_matting": "VideoMaMa",
-            "tipo_salida": "matting-matte",
-            "formato_salida": "png",
-            "servidor_samosa": {
-                "host": "127.0.0.1",
-                "puerto": free_port(),
-                "ruta_ejecutable": str(FAKE_SERVICE),
-                "ruta_sammie_instalacion": str(self.sammie),
-            },
-            "tiempo_espera_servidor": 5,
+            "ruta_sammie": str(self.sammie),
+            "seleccion": {"texto": "person"},
+            "ajustes": {"sam_model": "Large", "grow": 18, "matany_model": "VideoMaMa"},
             "reintentos_trabajo": 1,
-            "tiempo_espera_progreso": 0.05,
             "archivo_estado": "estado.json",
             "archivo_log": "cola.log",
         }
@@ -91,25 +78,82 @@ class QueueFixture:
 
 
 class ConfigAndDiscoveryTests(unittest.TestCase):
-    def test_config_is_strict_resolves_relative_operational_files_and_cli_model(self):
+    def test_config_is_strict_and_translates_the_selection(self):
         with tempfile.TemporaryDirectory(prefix="sammie-queue-config-") as folder:
             fixture = QueueFixture(Path(folder), project_names=("shot/project.sammie",))
-            config = queue.load_config(fixture.config_path, "MatAnyone")
-            self.assertEqual(config.matting_model, "MatAnyone")
+            fixture.data["seleccion"] = {"texto": "person", "objetos": "mayor", "esperados": 1, "umbral": 0.4}
+            fixture.write_config()
+            config = queue.load_config(fixture.config_path)
+            self.assertEqual(
+                config.selection, {"text": "person", "objects": "largest", "expected": 1, "threshold": 0.4}
+            )
             self.assertEqual(config.state_file, fixture.config_path.parent / "estado.json")
             self.assertEqual(config.log_file, fixture.config_path.parent / "cola.log")
-            self.assertEqual(config.server.python, fixture.sammie / "venv" / "bin" / "python")
+            self.assertEqual(config.python, fixture.sammie / ".venv" / "bin" / "python")
 
-            fixture.data["formato_salida"] = "exr"
-            fixture.write_config()
-            with self.assertRaisesRegex(queue.ConfigError, "formato_salida debe ser png"):
-                queue.load_config(fixture.config_path)
+            good = dict(fixture.data)
+            for key, value, error in (
+                ("clave_desconocida", True, "no admitidas"),
+                ("servidor_samosa", {}, "version con Samosa"),
+                ("seleccion", {}, "texto es obligatorio"),
+                ("seleccion", {"texto": "person", "objetos": "uno"}, "todos, mayor"),
+                ("seleccion", {"texto": "person", "objetos": True}, "todos, mayor"),
+                ("seleccion", {"texto": "person", "umbral": 1}, "menor que 1"),
+                ("seleccion", {"texto": "person", "esperados": 0}, "mayor que cero"),
+                ("excepciones", [{"seleccion": {}}], "faltan: patron"),
+                ("excluir", "*.mov", "lista de textos"),
+                ("salidas", ["juntos", "tiff"], "una o mas de"),
+                ("salidas", [], "una o mas de"),
+                ("ruta_sammie", str(fixture.projects), "sammie/headless.py"),
+            ):
+                with self.subTest(key=key, value=value):
+                    fixture.data = {**good, key: value}
+                    fixture.write_config()
+                    with self.assertRaisesRegex(queue.ConfigError, error):
+                        queue.load_config(fixture.config_path)
 
-            fixture.data["formato_salida"] = "png"
-            fixture.data["clave_desconocida"] = True
+    def test_last_matching_exception_wins_and_projects_keep_their_settings(self):
+        with tempfile.TemporaryDirectory(prefix="sammie-queue-exceptions-") as folder:
+            fixture = QueueFixture(Path(folder), project_names=("day/a.mov", "day/b.mov", "c.sammie"))
+            fixture.data["excepciones"] = [
+                {"patron": "day/*", "seleccion": {"texto": "car"}, "ajustes": {"grow": 0}},
+                {"patron": "day/b.mov", "seleccion": {"esperados": 2}, "ajustes": {"grow": 5}},
+            ]
             fixture.write_config()
-            with self.assertRaisesRegex(queue.ConfigError, "no admitidas"):
-                queue.load_config(fixture.config_path)
+            clips = {p.identifier: p for p in queue.discover_projects(queue.load_config(fixture.config_path))}
+            self.assertEqual(clips["day/a.mov"].selection, {"text": "car"})
+            self.assertEqual(clips["day/a.mov"].settings["grow"], 0)
+            self.assertEqual(clips["day/b.mov"].selection, {"text": "car", "expected": 2})
+            self.assertEqual(
+                clips["day/b.mov"].settings, {"sam_model": "Large", "grow": 5, "matany_model": "VideoMaMa"}
+            )
+            self.assertEqual(clips["c.sammie"].settings, {})
+            self.assertEqual(len({clip.fingerprint() for clip in clips.values()}), 3)
+
+            config = queue.load_config(fixture.config_path, "MatAnyone2")
+            for clip in queue.discover_projects(config):
+                self.assertEqual(clip.settings["matany_model"], "MatAnyone2")
+
+    def test_scan_finds_videos_prefers_the_saved_project_and_applies_exclusions(self):
+        with tempfile.TemporaryDirectory(prefix="sammie-queue-videos-") as folder:
+            fixture = QueueFixture(Path(folder), project_names=(
+                "one.mov", "one.sammie", "two.MP4", "two-Matting-Alpha.mov", "notes.txt", ".hidden.mov",
+            ))
+            fixture.data["excluir"] = ["*-Matting-*"]
+            fixture.write_config()
+            projects = queue.discover_projects(queue.load_config(fixture.config_path))
+            self.assertEqual([p.identifier for p in projects], ["one.sammie", "two.MP4"])
+
+    def test_scan_rejects_outputs_that_collide_or_nest(self):
+        for names, error in (
+            (("one.mov", "one.mp4"), "misma salida"),
+            (("one.mov", "one/two.mov"), "quedaria dentro"),
+            (("vista_previa/one.mov",), "reservado"),
+        ):
+            with self.subTest(names=names), tempfile.TemporaryDirectory(prefix="sammie-queue-nest-") as folder:
+                fixture = QueueFixture(Path(folder), project_names=names)
+                with self.assertRaisesRegex(queue.QueueError, error):
+                    queue.discover_projects(queue.load_config(fixture.config_path))
 
     def test_scan_has_positive_control_is_sorted_and_preserves_relative_hierarchy(self):
         with tempfile.TemporaryDirectory(prefix="sammie-queue-scan-") as folder:
@@ -120,8 +164,8 @@ class ConfigAndDiscoveryTests(unittest.TestCase):
             self.assertEqual([project.identifier for project in projects], [
                 "a/proyecto.sammie", "b/proyecto.sammie"
             ])
-            self.assertEqual(projects[0].output_dir, fixture.outputs / "a")
-            self.assertEqual(projects[1].output_dir, fixture.outputs / "b")
+            self.assertEqual(projects[0].output_dir, fixture.outputs / "a" / "proyecto")
+            self.assertEqual(projects[1].output_dir, fixture.outputs / "b" / "proyecto")
 
     def test_scan_rejects_symlink_project_instead_of_leaving_the_census_vacuous(self):
         with tempfile.TemporaryDirectory(prefix="sammie-queue-link-") as folder:
@@ -133,25 +177,12 @@ class ConfigAndDiscoveryTests(unittest.TestCase):
             with self.assertRaisesRegex(queue.QueueError, "symlink"):
                 queue.discover_projects(queue.load_config(fixture.config_path))
 
-    def test_http_ignores_proxy_environment_and_ipv6_is_rejected_before_bind(self):
-        with tempfile.TemporaryDirectory(prefix="sammie-queue-host-") as folder:
-            fixture = QueueFixture(Path(folder), project_names=("shot/project.sammie",))
-            client = queue.SamosaClient(queue.load_config(fixture.config_path))
-            try:
-                self.assertFalse(client.session.trust_env)
-            finally:
-                client.session.close()
-            fixture.data["servidor_samosa"]["host"] = "::1"
-            fixture.write_config()
-            with self.assertRaisesRegex(queue.ConfigError, "exactamente 127.0.0.1"):
-                queue.load_config(fixture.config_path)
-
 
 class StateAndOutputTests(unittest.TestCase):
     def test_state_replace_failure_preserves_previous_json(self):
         with tempfile.TemporaryDirectory(prefix="sammie-queue-state-") as folder:
             root = Path(folder)
-            state = queue.StateStore(root / "state.json", "config-a")
+            state = queue.StateStore(root / "state.json")
             project_path = root / "project.sammie"
             project_path.write_bytes(b"project")
             project = queue.Project("project.sammie", project_path, root / "output")
@@ -163,28 +194,28 @@ class StateAndOutputTests(unittest.TestCase):
             self.assertEqual(state.path.read_bytes(), before)
             self.assertEqual(json.loads(before)["projects"]["project.sammie"]["status"], "pending")
 
-    def test_state_v1_is_rejected_with_png_migration_guidance(self):
-        with tempfile.TemporaryDirectory(prefix="sammie-queue-state-v1-") as folder:
-            root = Path(folder)
-            path = root / "estado.json"
-            path.write_text(
-                json.dumps({"schema_version": 1, "projects": {}}), encoding="utf-8"
-            )
-            with self.assertRaisesRegex(queue.QueueError, "estado EXR v1.*archive"):
-                queue.StateStore(path, "config-png")
+    def test_state_from_the_samosa_versions_is_rejected_with_guidance(self):
+        with tempfile.TemporaryDirectory(prefix="sammie-queue-state-old-") as folder:
+            path = Path(folder) / "estado.json"
+            for version in (1, 2):
+                path.write_text(
+                    json.dumps({"schema_version": version, "projects": {}}), encoding="utf-8"
+                )
+                with self.assertRaisesRegex(queue.QueueError, "Samosa.*mueva"):
+                    queue.StateStore(path)
 
     def test_png_validation_has_positive_floor_and_detects_a_missing_middle_frame(self):
         with tempfile.TemporaryDirectory(prefix="sammie-queue-png-") as folder:
             root = Path(folder)
             for frame in range(3):
                 write_png(root / f"matte.{frame:04d}.png")
-            report = queue.validate_png_sequence(root, 3, 64, 48)
+            report = queue.validate_sequence(root, 3, 64, 48)
             self.assertEqual(report.frame_count, 3)
             self.assertGreater(report.total_bytes, 0)
             self.assertEqual((report.width, report.height), (64, 48))
             (root / "matte.0001.png").unlink()
             with self.assertRaisesRegex(queue.QueueError, "incompleta"):
-                queue.validate_png_sequence(root, 3, 64, 48)
+                queue.validate_sequence(root, 3, 64, 48)
 
     def test_png_validation_rejects_duplicate_bad_name_and_unexpected_exr(self):
         with tempfile.TemporaryDirectory(prefix="sammie-queue-png-names-") as folder:
@@ -203,7 +234,7 @@ class StateAndOutputTests(unittest.TestCase):
                         else:
                             (case_root / name).write_bytes(b"not-used")
                     with self.assertRaisesRegex(queue.QueueError, error):
-                        queue.validate_png_sequence(case_root, 1, 64, 48)
+                        queue.validate_sequence(case_root, 1, 64, 48)
 
     def test_png_validation_rejects_empty_and_corrupt_files(self):
         with tempfile.TemporaryDirectory(prefix="sammie-queue-png-invalid-") as folder:
@@ -211,7 +242,7 @@ class StateAndOutputTests(unittest.TestCase):
             empty_sequence = root / "empty-sequence"
             empty_sequence.mkdir()
             with self.assertRaisesRegex(queue.QueueError, "no contiene datos"):
-                queue.validate_png_sequence(empty_sequence, 1, 64, 48)
+                queue.validate_sequence(empty_sequence, 1, 64, 48)
             for case, payload, error in (
                 ("empty", b"", "vacio"),
                 ("corrupt", b"not-a-png", "ilegible"),
@@ -221,7 +252,7 @@ class StateAndOutputTests(unittest.TestCase):
                     case_root.mkdir()
                     (case_root / "matte.0000.png").write_bytes(payload)
                     with self.assertRaisesRegex(queue.QueueError, error):
-                        queue.validate_png_sequence(case_root, 1, 64, 48)
+                        queue.validate_sequence(case_root, 1, 64, 48)
 
     def test_png_validation_rejects_wrong_channel_contract_and_bit_depth(self):
         with tempfile.TemporaryDirectory(prefix="sammie-queue-png-channels-") as folder:
@@ -242,7 +273,7 @@ class StateAndOutputTests(unittest.TestCase):
                         unequal_rgb=unequal,
                     )
                     with self.assertRaisesRegex(queue.QueueError, error):
-                        queue.validate_png_sequence(case_root, 1, 64, 48)
+                        queue.validate_sequence(case_root, 1, 64, 48)
 
     def test_png_validation_rejects_inconsistent_and_unexpected_dimensions(self):
         with tempfile.TemporaryDirectory(prefix="sammie-queue-png-dimensions-") as folder:
@@ -252,13 +283,13 @@ class StateAndOutputTests(unittest.TestCase):
             write_png(inconsistent / "matte.0000.png")
             write_png(inconsistent / "matte.0001.png", width=32)
             with self.assertRaisesRegex(queue.QueueError, "inconsistentes"):
-                queue.validate_png_sequence(inconsistent, 2, 64, 48)
+                queue.validate_sequence(inconsistent, 2, 64, 48)
 
             wrong = root / "wrong"
             wrong.mkdir()
             write_png(wrong / "matte.0000.png", width=32)
             with self.assertRaisesRegex(queue.QueueError, "distintas de las esperadas"):
-                queue.validate_png_sequence(wrong, 1, 64, 48)
+                queue.validate_sequence(wrong, 1, 64, 48)
 
     def test_png_validation_observes_an_already_requested_interruption(self):
         with tempfile.TemporaryDirectory(prefix="sammie-queue-png-stop-") as folder:
@@ -267,15 +298,15 @@ class StateAndOutputTests(unittest.TestCase):
             stop_event = threading.Event()
             stop_event.set()
             with self.assertRaisesRegex(queue.InterruptedRun, "validando"):
-                queue.validate_png_sequence(root, 1, 64, 48, stop_event)
+                queue.validate_sequence(root, 1, 64, 48, stop_event)
 
     def test_cross_filesystem_promotion_validates_copy_before_atomic_rename(self):
         with tempfile.TemporaryDirectory(prefix="sammie-queue-promote-") as folder:
             root = Path(folder)
             source = root / "source"
-            source.mkdir()
+            (source / "combined").mkdir(parents=True)
             for frame in range(2):
-                write_png(source / f"matte.{frame:04d}.png")
+                write_png(source / "combined" / f"matte.{frame:04d}.png")
             destination = root / "final"
             real_replace = os.replace
             calls = 0
@@ -296,9 +327,9 @@ class StateAndOutputTests(unittest.TestCase):
                 mock.patch.object(queue.os, "replace", side_effect=cross_device_once),
                 mock.patch.object(queue, "_fsync_directory", side_effect=record_fsync),
             ):
-                queue.promote_output(source, destination, 2, 64, 48)
+                queue.promote_output(source, destination, ["combined"], 2, 64, 48)
             self.assertFalse(source.exists())
-            self.assertEqual(queue.validate_png_sequence(destination, 2, 64, 48).frame_count, 2)
+            self.assertEqual(queue.validate_sequence(destination / "combined", 2, 64, 48).frame_count, 2)
             self.assertGreaterEqual(calls, 2)
             self.assertIn(source, synced_directories)
             self.assertGreaterEqual(synced_directories.count(root), 2)
@@ -308,20 +339,20 @@ class StateAndOutputTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="sammie-queue-promote-invalid-") as folder:
             root = Path(folder)
             source = root / "source"
-            source.mkdir()
-            write_png(source / "matte.0000.png")
+            (source / "combined").mkdir(parents=True)
+            write_png(source / "combined" / "matte.0000.png")
             destination = root / "final"
 
             with (
                 mock.patch.object(queue.os, "replace", side_effect=OSError(errno.EXDEV, "cross-device")),
                 mock.patch.object(
                     queue,
-                    "validate_png_sequence",
+                    "validate_sequence",
                     side_effect=queue.QueueError("copia deliberadamente invalida"),
                 ),
             ):
                 with self.assertRaisesRegex(queue.QueueError, "deliberadamente invalida"):
-                    queue.promote_output(source, destination, 1, 64, 48)
+                    queue.promote_output(source, destination, ["combined"], 1, 64, 48)
 
             self.assertTrue(source.is_dir())
             self.assertFalse(destination.exists())
@@ -356,39 +387,57 @@ class ProcessLifecycleTests(unittest.TestCase):
             finally:
                 first.process_lock.release()
 
-    def test_stop_does_not_mask_a_child_that_survives_sigkill(self):
-        class HungProcess:
-            pid = 43210
+    def run_fake(self, folder, name, stop_event=None, stall=1800):
+        fixture = QueueFixture(Path(folder), project_names=(name,))
+        fixture.data["tiempo_sin_progreso"] = stall
+        fixture.write_config()
+        config = queue.load_config(fixture.config_path)
+        project = queue.discover_projects(config)[0]
+        runner = queue.SammieRunner(config, self.logger())
+        started = []
+        real_popen = subprocess.Popen
 
-            def poll(self):
-                return None
+        def popen(*args, **kwargs):
+            started.append(real_popen(*args, **kwargs))
+            return started[-1]
 
-            def wait(self, timeout):
-                raise subprocess.TimeoutExpired("fake-samosa", timeout)
+        try:
+            with mock.patch.object(queue.subprocess, "Popen", side_effect=popen):
+                return runner.run({
+                    "input": str(project.path), "session_dir": str(Path(folder) / "session"),
+                    "selection": project.selection, "settings": project.settings,
+                    "preview_path": str(Path(folder) / "preview.jpg"), "detect_only": True,
+                }, stop_event or threading.Event())
+        finally:
+            self.assertEqual(len(started), 1)
+            self.assertIsNotNone(started[0].returncode, "El proceso de Sammie sigue vivo")
 
-        with tempfile.TemporaryDirectory(prefix="sammie-queue-kill-") as folder:
-            fixture = QueueFixture(Path(folder), project_names=("shot.sammie",))
-            config = queue.load_config(fixture.config_path)
-            process = queue.SamosaProcess(config, self.logger())
-            process.process = HungProcess()
-            process.session_root = Path(folder) / "live-session"
-            process.session_root.mkdir()
+    def test_runner_reports_crashes_garbage_and_silence_and_leaves_no_process(self):
+        for name, error in (
+            ("crash.mov", "sin resultado con codigo 7"),
+            ("garbage.mov", "no valido"),
+            ("silent.mov", "sin progreso"),
+        ):
             with (
-                mock.patch.object(
-                    process.client,
-                    "request",
-                    side_effect=queue.QueueError("shutdown unavailable"),
-                ),
-                mock.patch.object(queue.os, "killpg") as killpg,
+                self.subTest(name=name),
+                tempfile.TemporaryDirectory(prefix="sammie-queue-runner-") as folder,
+                mock.patch.object(queue, "CANCEL_TIMEOUT", 0.3),
             ):
-                process.stop()
+                with self.assertRaisesRegex(queue.QueueError, error):
+                    self.run_fake(folder, name, stall=0.5)
 
-            self.assertIsNotNone(process.process)
-            self.assertTrue(process.session_root.is_dir())
-            self.assertEqual(
-                killpg.call_args_list,
-                [mock.call(43210, queue.signal.SIGTERM), mock.call(43210, queue.signal.SIGKILL)],
-            )
+    def test_a_child_that_ignores_the_cancellation_is_killed(self):
+        with (
+            tempfile.TemporaryDirectory(prefix="sammie-queue-kill-") as folder,
+            mock.patch.object(queue, "CANCEL_TIMEOUT", 0.3),
+        ):
+            stop_event = threading.Event()
+            timer = threading.Timer(0.5, stop_event.set)
+            timer.start()
+            started = time.monotonic()
+            with self.assertRaises(queue.InterruptedRun):
+                self.run_fake(folder, "stubborn.mov", stop_event)
+            self.assertLess(time.monotonic() - started, 6)
 
 
 class FakeProcessIntegrationTests(unittest.TestCase):
@@ -399,7 +448,7 @@ class FakeProcessIntegrationTests(unittest.TestCase):
         logger.setLevel(logging.INFO)
         return logger
 
-    def test_full_serial_queue_and_resume_without_starting_an_empty_server(self):
+    def test_full_serial_queue_and_resume_without_running_sammie_again(self):
         with tempfile.TemporaryDirectory(prefix="sammie-queue-full-") as folder:
             fixture = QueueFixture(Path(folder))
             config = queue.load_config(fixture.config_path)
@@ -407,18 +456,18 @@ class FakeProcessIntegrationTests(unittest.TestCase):
             self.assertEqual(first.discovered, 2)
             self.assertEqual(first.completed, 2)
             self.assertEqual(first.failed, 0)
-            for output in (fixture.outputs / "a", fixture.outputs / "b"):
+            for output in (fixture.outputs / "a" / "proyecto", fixture.outputs / "b" / "proyecto"):
                 self.assertTrue((output / "reporte.txt").is_file())
                 report_text = (output / "reporte.txt").read_text(encoding="utf-8")
                 self.assertIn("Tipo de salida: Matting-Matte", report_text)
-                self.assertIn("Formato: png", report_text)
-                self.assertIn("Frames PNG: 3", report_text)
+                self.assertIn("Salidas: combined", report_text)
+                self.assertIn("Frames: 3", report_text)
                 self.assertIn("Dimensiones: 64x48", report_text)
-                report = queue.validate_png_sequence(output, 3, 64, 48)
+                report = queue.validate_sequence(output / "combined", 3, 64, 48)
                 self.assertEqual(report.frame_count, 3)
                 self.assertGreater(report.total_bytes, 0)
             state = json.loads(config.state_file.read_text(encoding="utf-8"))
-            self.assertEqual(state["schema_version"], 2)
+            self.assertEqual(state["schema_version"], 3)
             self.assertEqual(state["queue"]["terminal_state"], "complete")
             self.assertGreater(state["queue"]["wall_clock_seconds"], 0)
             self.assertGreater(state["queue"]["accumulated_processing_seconds"], 0)
@@ -445,11 +494,11 @@ class FakeProcessIntegrationTests(unittest.TestCase):
             aggregate_markdown = (fixture.outputs / "resumen_cola.md").read_text(encoding="utf-8")
             self.assertIn("# Resumen de cola de render", aggregate_markdown)
             self.assertIn("Frames en esta ejecucion: 6 procesados, 0 reutilizados", aggregate_markdown)
-            with socket.socket() as probe:
-                self.assertNotEqual(probe.connect_ex((config.server.host, config.server.port)), 0)
+            self.assertEqual(list((fixture.outputs / ".staging").iterdir()), [])
 
             mtimes = {path: path.stat().st_mtime_ns for path in fixture.outputs.rglob("*.png")}
-            second = queue.BatchQueue(config, self.logger(), threading.Event()).run()
+            with mock.patch.object(queue.SammieRunner, "run", side_effect=AssertionError("no debe ejecutarse")):
+                second = queue.BatchQueue(config, self.logger(), threading.Event()).run()
             self.assertEqual(second.discovered, 2)
             self.assertEqual(second.completed, 0)
             self.assertEqual(second.skipped, 2)
@@ -486,29 +535,9 @@ class FakeProcessIntegrationTests(unittest.TestCase):
             self.assertEqual(aggregate_json["terminal_state"], "interrupted")
             self.assertTrue(aggregate_json["terminal_message"])
             self.assertIn("interrump", (fixture.outputs / "resumen_cola.md").read_text(encoding="utf-8"))
-            with socket.socket() as probe:
-                self.assertNotEqual(probe.connect_ex((config.server.host, config.server.port)), 0)
+            self.assertEqual(list((fixture.outputs / ".staging").iterdir()), [])
 
-    def test_interruption_during_project_load_is_prompt_and_stops_child(self):
-        with tempfile.TemporaryDirectory(prefix="sammie-queue-load-signal-") as folder:
-            fixture = QueueFixture(Path(folder), project_names=("slow-load.sammie",))
-            config = queue.load_config(fixture.config_path)
-            stop_event = threading.Event()
-            timer = threading.Timer(0.8, stop_event.set)
-            started = time.monotonic()
-            timer.start()
-            try:
-                with self.assertRaises(queue.InterruptedRun):
-                    queue.BatchQueue(config, self.logger(), stop_event).run()
-            finally:
-                timer.cancel()
-            self.assertLess(time.monotonic() - started, 8)
-            state = json.loads(config.state_file.read_text(encoding="utf-8"))
-            self.assertEqual(state["projects"]["slow-load.sammie"]["status"], "interrupted")
-            with socket.socket() as probe:
-                self.assertNotEqual(probe.connect_ex((config.server.host, config.server.port)), 0)
-
-    def test_retry_restarts_dirty_server_and_second_attempt_completes(self):
+    def test_retry_uses_a_new_process_and_second_attempt_completes(self):
         with tempfile.TemporaryDirectory(prefix="sammie-queue-retry-") as folder:
             fixture = QueueFixture(Path(folder), project_names=("retry.sammie",))
             config = queue.load_config(fixture.config_path)
@@ -530,61 +559,108 @@ class FakeProcessIntegrationTests(unittest.TestCase):
             )
             self.assertTrue((fixture.outputs / "retry" / "reporte.txt").is_file())
 
-    def test_settings_write_has_a_negative_readback_control(self):
-        with tempfile.TemporaryDirectory(prefix="sammie-queue-readback-") as folder:
-            fixture = QueueFixture(Path(folder), project_names=("ignore-settings.sammie",))
-            fixture.data["reintentos_trabajo"] = 0
-            fixture.write_config()
-            config = queue.load_config(fixture.config_path)
-            summary = queue.BatchQueue(config, self.logger(), threading.Event()).run()
-            self.assertEqual(summary.discovered, 1)
-            self.assertEqual(summary.completed, 0)
-            self.assertEqual(summary.failed, 1)
-            state = json.loads(config.state_file.read_text(encoding="utf-8"))
-            self.assertIn("no confirmo", state["projects"]["ignore-settings.sammie"]["error"])
-            self.assertFalse((fixture.outputs / "ignore-settings").exists())
-
-    def test_export_metadata_has_negative_controls(self):
-        for project_name, error in (
-            ("invalid-sequence-metadata.sammie", "no confirmo una secuencia"),
-            ("invalid-path-metadata.sammie", "primer frame PNG"),
-            ("invalid-folder-metadata.sammie", "folder invalido"),
-            ("invalid-count-metadata.sammie", "reporto 2 frames"),
+    def test_sammie_results_have_negative_controls(self):
+        for name, error in (
+            ("invalid-size.mov", "width y height positivos"),
+            ("invalid-count.mov", "reporto 2 frames"),
+            ("missing-frame.mov", "incompleta"),
+            ("extra-folder.mov", "inesperadas"),
         ):
-            with self.subTest(project=project_name):
-                with tempfile.TemporaryDirectory(prefix="sammie-queue-metadata-") as folder:
-                    fixture = QueueFixture(Path(folder), project_names=(project_name,))
-                    fixture.data["reintentos_trabajo"] = 0
-                    fixture.write_config()
-                    config = queue.load_config(fixture.config_path)
+            with self.subTest(name=name), tempfile.TemporaryDirectory(prefix="sammie-queue-result-") as folder:
+                fixture = QueueFixture(Path(folder), project_names=(name,))
+                fixture.data["reintentos_trabajo"] = 0
+                fixture.write_config()
+                config = queue.load_config(fixture.config_path)
+                summary = queue.BatchQueue(config, self.logger(), threading.Event()).run()
+                self.assertEqual((summary.completed, summary.failed), (0, 1))
+                state = json.loads(config.state_file.read_text(encoding="utf-8"))
+                self.assertIn(error, state["projects"][name]["error"])
+                self.assertFalse((fixture.outputs / Path(name).stem).exists())
 
-                    summary = queue.BatchQueue(
-                        config, self.logger(), threading.Event()
-                    ).run()
+    def test_the_three_outputs_are_validated_and_resumed(self):
+        with tempfile.TemporaryDirectory(prefix="sammie-queue-outputs-") as folder:
+            fixture = QueueFixture(Path(folder), project_names=("shot.mov",))
+            fixture.data["salidas"] = ["exr", "separados", "juntos"]
+            fixture.write_config()
+            exr = np.zeros((48, 64, 3), np.float32)
+            exr[:, :20] = 0.5
+            self.assertTrue(cv2.imwrite(str(fixture.sammie / "frame.exr"), exr))
+            config = queue.load_config(fixture.config_path)
+            first = queue.BatchQueue(config, self.logger(), threading.Event()).run()
+            self.assertEqual((first.completed, first.failed), (1, 0))
+            shot = fixture.outputs / "shot"
+            self.assertEqual(
+                sorted(p.name for p in shot.iterdir()), ["combined", "exr", "object_0", "reporte.txt"]
+            )
+            second = queue.BatchQueue(config, self.logger(), threading.Event()).run()
+            self.assertEqual(second.skipped, 1)
 
-                    self.assertEqual(summary.completed, 0)
-                    self.assertEqual(summary.failed, 1)
-                    state = json.loads(config.state_file.read_text(encoding="utf-8"))
-                    self.assertIn(error, state["projects"][project_name]["error"])
-                    self.assertFalse((fixture.outputs / Path(project_name).stem).exists())
+            cv2.imwrite(str(shot / "exr" / "shot.0001.exr"), exr * 4)
+            third = queue.BatchQueue(config, self.logger(), threading.Event()).run()
+            self.assertEqual(third.failed, 1)
+            state = json.loads(config.state_file.read_text(encoding="utf-8"))
+            self.assertIn("fuera de 0 a 1", state["projects"]["shot.mov"]["error"])
 
-    def test_project_load_rejects_an_unrecognized_saved_sam_model(self):
-        with tempfile.TemporaryDirectory(prefix="sammie-queue-invalid-sam-") as folder:
-            fixture = QueueFixture(Path(folder), project_names=("invalid-sam-model.sammie",))
-            fixture.data["reintentos_trabajo"] = 0
+    def test_a_wrong_setting_stops_the_queue_before_any_render(self):
+        with tempfile.TemporaryDirectory(prefix="sammie-queue-setting-") as folder:
+            fixture = QueueFixture(Path(folder), project_names=("a.mov", "b.mov"))
+            fixture.data["ajustes"]["gorw"] = 3
             fixture.write_config()
             config = queue.load_config(fixture.config_path)
+            with mock.patch.object(queue.SammieRunner, "run", side_effect=AssertionError("no debe ejecutarse")):
+                with self.assertRaisesRegex(queue.ConfigError, "a.mov: Unknown setting: gorw"):
+                    queue.BatchQueue(config, self.logger(), threading.Event()).run()
 
-            summary = queue.BatchQueue(config, self.logger(), threading.Event()).run()
-
-            self.assertEqual(summary.completed, 0)
-            self.assertEqual(summary.failed, 1)
+    def test_unclear_selection_waits_for_review_without_stopping_the_queue(self):
+        with tempfile.TemporaryDirectory(prefix="sammie-queue-review-") as folder:
+            fixture = QueueFixture(Path(folder), project_names=("crowd.mov", "nobody.mov", "z.mov"))
+            config = queue.load_config(fixture.config_path)
+            first = queue.BatchQueue(config, self.logger(), threading.Event()).run()
+            self.assertEqual((first.completed, first.review, first.failed), (2, 1, 0))
+            self.assertFalse((fixture.outputs / "nobody").exists())
+            self.assertTrue((fixture.outputs / "vista_previa" / "nobody.mov.jpg").is_file())
             state = json.loads(config.state_file.read_text(encoding="utf-8"))
-            self.assertIn(
-                "sam_model admitido",
-                state["projects"]["invalid-sam-model.sammie"]["error"],
-            )
-            self.assertFalse((fixture.outputs / "invalid-sam-model").exists())
+            self.assertEqual(state["projects"]["nobody.mov"]["status"], "review")
+            self.assertEqual(state["projects"]["nobody.mov"]["attempts"], 1)
+            report = json.loads((fixture.outputs / "resumen_cola.json").read_text(encoding="utf-8"))
+            self.assertEqual((report["terminal_state"], report["projects_review"]), ("review", 1))
+            self.assertIn("objects changes", (fixture.outputs / "resumen_cola.md").read_text(encoding="utf-8"))
+            self.assertIn("objects changes", (fixture.outputs / "crowd" / "reporte.txt").read_text(encoding="utf-8"))
+
+            # Sin cambios no se repite; con otra seleccion para ese plano, si, y solo ese
+            second = queue.BatchQueue(config, self.logger(), threading.Event()).run()
+            self.assertEqual((second.completed, second.skipped, second.review), (0, 2, 1))
+            (fixture.projects / "nobody.sammie").write_bytes(b"project")
+            third = queue.BatchQueue(config, self.logger(), threading.Event()).run()
+            self.assertEqual((third.completed, third.skipped, third.review), (0, 2, 1))
+            fixture.data["excepciones"] = [{"patron": "nobody.*", "seleccion": {"texto": "dog"}}]
+            fixture.write_config()
+            config = queue.load_config(fixture.config_path)
+            with mock.patch.object(
+                queue.SammieRunner, "run", side_effect=queue.ReviewNeeded("otra vez")
+            ) as run:
+                queue.BatchQueue(config, self.logger(), threading.Event()).run()
+            self.assertEqual(run.call_count, 1)
+
+    def test_preview_shows_every_clip_without_touching_the_state(self):
+        with tempfile.TemporaryDirectory(prefix="sammie-queue-preview-") as folder:
+            fixture = QueueFixture(Path(folder), project_names=(
+                "a & b.mov", "nobody.mov", "crash.mov", "day/saved.sammie",
+            ))
+            config = queue.load_config(fixture.config_path)
+            page, pending = queue.BatchQueue(config, self.logger(), threading.Event()).preview()
+            self.assertEqual(pending, 2)
+            text = page.read_text(encoding="utf-8")
+            self.assertEqual(text.count("<article"), 4)
+            self.assertLess(text.index("crash.mov"), text.index("nobody.mov"))
+            self.assertLess(text.index("nobody.mov"), text.index("a &amp; b.mov"))
+            self.assertIn('src="a%20%26%20b.mov.jpg"', text)
+            self.assertIn("Puntos guardados", text)
+            self.assertTrue((page.parent / "day" / "saved.sammie.jpg").is_file())
+            self.assertFalse(config.state_file.exists())
+            self.assertEqual(sorted(p.name for p in fixture.outputs.iterdir()), [".staging", "vista_previa"])
+            # Deja libre el lock para el render
+            queue.BatchQueue(config, self.logger(), threading.Event()).process_lock.release()
 
     def test_project_changed_during_render_is_not_promoted_or_marked_complete(self):
         with tempfile.TemporaryDirectory(prefix="sammie-queue-project-change-") as folder:
@@ -621,7 +697,7 @@ class FakeProcessIntegrationTests(unittest.TestCase):
             state = json.loads(config.state_file.read_text(encoding="utf-8"))
             self.assertIn("reporte.txt", state["projects"]["shot.sammie"]["error"])
 
-    def test_real_sigint_returns_130_persists_interruption_and_reaps_server(self):
+    def test_real_sigint_returns_130_and_persists_the_interruption(self):
         with tempfile.TemporaryDirectory(prefix="sammie-queue-real-sigint-") as folder:
             fixture = QueueFixture(Path(folder), project_names=("slow.sammie",))
             process = subprocess.Popen(
@@ -663,11 +739,7 @@ class FakeProcessIntegrationTests(unittest.TestCase):
             self.assertEqual(process.returncode, 130, output)
             state = json.loads(state_path.read_text(encoding="utf-8"))
             self.assertEqual(state["projects"]["slow.sammie"]["status"], "interrupted")
-            with socket.socket() as probe:
-                self.assertNotEqual(
-                    probe.connect_ex(("127.0.0.1", fixture.data["servidor_samosa"]["puerto"])),
-                    0,
-                )
+            self.assertEqual(list((fixture.outputs / ".staging").iterdir()), [])
 
 
 if __name__ == "__main__":
