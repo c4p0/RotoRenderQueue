@@ -65,6 +65,8 @@ OLD_KEYS = {
 OLD_VALUES = {"juntos": "combined", "separados": "separate", "todos": "all", "mayor": "largest"}
 CHECK_TIMEOUT = 60.0
 SETTLE_SECONDS = 10  # A new input that changed more recently may still be being copied
+WATCH_SECONDS = 5  # Between two looks for new clips with --watch
+WATCH_RETRY_SECONDS = 30  # After an error with --watch
 MAX_LOOKS = 3  # Times that a run takes a clip whose file keeps changing
 CANCEL_TIMEOUT = 20.0
 KILL_TIMEOUT = 5.0
@@ -562,11 +564,7 @@ def _atomic_write(path: Path, content: bytes) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, path)
-        directory_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
+        _fsync_directory(path.parent)
     finally:
         if temporary.exists():
             temporary.unlink()
@@ -1189,6 +1187,31 @@ def expected_output_folders(project: Project, objects: object) -> list[str]:
     return folders
 
 
+def check_result(
+    project: Project, result: dict[str, object], folder: Path, stop_event: threading.Event
+) -> tuple[list[str], SequenceReport]:
+    """Check what Sammie says that it rendered against the files. Returns the output folders."""
+    if result.get("status") != "complete":
+        raise QueueError(f"Sammie: {result.get('reason') or result.get('status')}")
+    total_frames, width, height = (result.get(key) for key in ("total_frames", "width", "height"))
+    if not all(
+        isinstance(value, int) and not isinstance(value, bool) and value > 0
+        for value in (total_frames, width, height)
+    ):
+        raise QueueError(tr("Sammie did not return positive total_frames, width and height"))
+    if result.get("frames_written") != total_frames:
+        raise QueueError(
+            tr(
+                "Sammie reported {written} frames, {expected} were expected",
+                written=result.get("frames_written"), expected=total_frames,
+            )
+        )
+    outputs = expected_output_folders(project, result.get("objects"))
+    if stop_event.is_set():
+        raise InterruptedRun(tr("Interrupted during {activity}", activity=tr("the export")))
+    return outputs, validate_outputs(folder, outputs, total_frames, width, height, stop_event)
+
+
 def _fsync_tree(root: Path, stop_event: threading.Event | None = None) -> None:
     for path in root.rglob("*"):
         if stop_event is not None and stop_event.is_set():
@@ -1206,6 +1229,9 @@ def _fsync_directory(path: Path) -> None:
     directory_fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     try:
         os.fsync(directory_fd)
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.ENOTSUP):  # Some network folders do not have it
+            raise
     finally:
         os.close(directory_fd)
 
@@ -1545,8 +1571,11 @@ class BatchQueue:
         only: tuple[str, ...] = (),
         redo: tuple[str, ...] = (),
         redo_changed: bool = False,
+        watch: bool = False,
     ):
         self.only = only
+        self.watch = watch
+        self.seen: dict[str, tuple[int, int] | None] = {}
         self.redo = redo
         self.redo_changed = redo_changed
         self.config = config
@@ -1755,34 +1784,14 @@ class BatchQueue:
             )
             if status == "review":
                 raise ReviewNeeded(tr("{reason}. Image: {path}", reason=result.get("reason"), path=preview))
-            if status != "complete":
-                raise QueueError(f"Sammie: {result.get('reason') or status}")
-            total_frames, width, height = (
-                result.get(key) for key in ("total_frames", "width", "height")
-            )
-            if not all(
-                isinstance(value, int) and not isinstance(value, bool) and value > 0
-                for value in (total_frames, width, height)
-            ):
-                raise QueueError(tr("Sammie did not return positive total_frames, width and height"))
-            if result.get("frames_written") != total_frames:
-                raise QueueError(
-                    tr(
-                        "Sammie reported {written} frames, {expected} were expected",
-                        written=result.get("frames_written"), expected=total_frames,
-                    )
-                )
-            outputs = expected_output_folders(project, result.get("objects"))
+            outputs, report = check_result(project, result, export_folder, self.stop_event)
+            total_frames, width, height = report.frame_count, report.width, report.height
             self.state.update(
                 project,
                 expected_outputs=outputs,
                 expected_frames=total_frames,
                 expected_width=width,
                 expected_height=height,
-            )
-            self._check_interrupted(tr("the export"))
-            report = validate_outputs(
-                export_folder, outputs, total_frames, width, height, self.stop_event
             )
             current_hash = hash_file(project.path, self.stop_event)
             if current_hash != project_hash:
@@ -1852,9 +1861,37 @@ class BatchQueue:
                 self._cleanup_attempt(attempt_root)
 
     def run(self) -> RunSummary:
+        """Render every clip. With watch, go on waiting for new ones until it is stopped."""
+        try:
+            if not self.watch:
+                return self._run_once()
+            first, last_error = True, None
+            while True:
+                seen = dict(self.seen)
+                try:
+                    projects = None if first else self._new_inputs(set())
+                    if first or projects:
+                        self._run_once(projects)
+                        self.logger.info(tr("Waiting for new clips"))
+                    first, last_error = False, None
+                    self.stop_event.wait(WATCH_SECONDS)
+                except InterruptedRun:
+                    raise
+                except (OSError, QueueError) as exc:
+                    # A bad file or a network folder that is not there: it can be solved while this waits
+                    self.seen = seen
+                    if str(exc) != last_error:
+                        last_error = str(exc)
+                        self.logger.error(tr("The queue will try again: %s"), exc)
+                    self.stop_event.wait(WATCH_RETRY_SECONDS)
+                self._check_interrupted(tr("the wait for new clips"))
+        finally:
+            self.process_lock.release()
+
+    def _run_once(self, projects: list[Project] | None = None) -> RunSummary:
         self.state.begin_queue()
         try:
-            summary = self._run_locked()
+            summary = self._run_locked(projects)
             terminal_state = "failed" if summary.failed else "review" if summary.review else "complete"
             messages = {"failed": tr("One or more clips failed"), "review": tr("There are clips to review")}
             report = write_queue_reports(
@@ -1880,8 +1917,6 @@ class BatchQueue:
         except QueueError as exc:
             self._write_reports_safely("failed", str(exc))
             raise
-        finally:
-            self.process_lock.release()
 
     def preview(self) -> tuple[Path, int]:
         """Only select, without rendering or touching the state. Returns the page and the clips to look at."""
@@ -2032,34 +2067,39 @@ class BatchQueue:
             raise QueueError(tr("{path} could not be set aside: {error}", path=project.output_dir, error=exc)) from exc
         self.logger.info(tr("Previous output set aside=%s: %s"), project.identifier, target)
 
-    def _run_locked(self) -> RunSummary:
+    def _run_locked(self, projects: list[Project] | None) -> RunSummary:
         self._clean_staging()
         outcomes: dict[str, str] = {}  # The last one of each clip
-        seen: dict[str, tuple[int, int] | None] = {}
-        projects = self._discover()
+        if projects is None:
+            projects = self._discover()
         self.logger.info(tr("Scan complete: %d clips"), len(projects))
         if not projects:
             self.logger.warning(tr("No videos or .sammie projects were found"))
-        redo = self.redo
         looks: dict[str, int] = {}
         while projects:
             self.discovered_ids |= {project.identifier for project in projects}
             for project in projects:
-                seen[project.identifier] = _file_signature(project.path)
+                self.seen[project.identifier] = _file_signature(project.path)
                 looks[project.identifier] = looks.get(project.identifier, 0) + 1
             self._check_jobs(projects)
-            self._run_projects(projects, self._matching(projects, redo) if redo else [], outcomes)
-            redo = ()
-            projects = self._new_inputs(seen, {name for name, count in looks.items() if count >= MAX_LOOKS})
+            redo = self._matching(projects, self.redo) if self.redo else []
+            self.redo = ()
+            self._run_projects(projects, redo, outcomes)
+            ignored = {name for name, count in looks.items() if count >= MAX_LOOKS}
+            projects = self._new_inputs(ignored)
             if projects:
                 self.logger.info(tr("Clips added while rendering: %d"), len(projects))
+            else:
+                for project in discover_projects(self.config) if ignored else []:
+                    if project.identifier in ignored:  # Only another change makes it be looked at again
+                        self.seen[project.identifier] = _file_signature(project.path)
         self._check_interrupted(tr("closing the queue"))
         results = list(outcomes.values())
         return RunSummary(
             len(results), *(results.count(name) for name in ("completed", "skipped", "failed", "review"))
         )
 
-    def _new_inputs(self, seen: dict[str, tuple[int, int] | None], ignored: set[str]) -> list[Project]:
+    def _new_inputs(self, ignored: set[str]) -> list[Project]:
         """Clips added or replaced since they were looked at, once nobody is writing them."""
         while True:
             self._check_interrupted(tr("the queue"))
@@ -2067,7 +2107,7 @@ class BatchQueue:
                 project for project in discover_projects(self.config)
                 if (not self.only or _matches(project.identifier, self.only))
                 and project.identifier not in ignored
-                and seen.get(project.identifier) != _file_signature(project.path)
+                and self.seen.get(project.identifier) != _file_signature(project.path)
             ]
             now = time.time()
             if not any(0 <= now - _modified(project.path) < SETTLE_SECONDS for project in projects):
@@ -2265,11 +2305,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Like --redo, for the finished clips whose input file changed",
     )
     parser.add_argument(
+        "--watch", action="store_true",
+        help="Do not end: wait for new clips and render them, until it is stopped",
+    )
+    parser.add_argument(
         "--status", action="store_true",
         help="Only print the state of the queue and its clips, as JSON. It can be used while it runs",
     )
     args = parser.parse_args(argv)
-    if args.status and (args.preview or args.select is not None or args.redo or args.redo_changed or args.only):
+    if args.status and (args.preview or args.select is not None or args.redo or args.redo_changed or args.only or args.watch):
         parser.error("--status can only be used with --config and --model")
     if args.preview and args.select is not None:
         parser.error("--preview and --select cannot be used together")
@@ -2277,6 +2321,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--render is only for --select")
     if (args.redo or args.redo_changed) and (args.preview or (args.select is not None and not args.render)):
         parser.error("--redo and --redo-changed are only for rendering")
+    if args.watch and (args.preview or (args.select is not None and not args.render)):
+        parser.error("--watch is only for rendering")
     return args
 
 
@@ -2301,13 +2347,13 @@ def main(argv: list[str] | None = None) -> int:
     previous_sigint = signal.signal(signal.SIGINT, request_stop)
     previous_sigterm = signal.signal(signal.SIGTERM, request_stop)
     try:
-        batch = BatchQueue(config, logger, stop_event, tuple(args.only), tuple(args.redo), args.redo_changed)
+        batch = BatchQueue(config, logger, stop_event, tuple(args.only), tuple(args.redo), args.redo_changed, args.watch)
         if args.select is not None:
             pending = batch.select(tuple(args.select))
             logger.info(tr("Manual selection finished. Clips still to look at: %d"), pending)
             if not args.render:
                 return 3 if pending else 0
-            batch = BatchQueue(config, logger, stop_event, tuple(args.only), tuple(args.redo), args.redo_changed)
+            batch = BatchQueue(config, logger, stop_event, tuple(args.only), tuple(args.redo), args.redo_changed, args.watch)
         if args.preview:
             page, pending = batch.preview()
             logger.info(tr("Preview ready, %d clips to look at: %s"), pending, page)

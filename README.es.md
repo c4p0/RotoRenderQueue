@@ -66,6 +66,7 @@ Otras opciones:
 | `--only "escena_03/*"` | Usa solo los planos que coincidan |
 | `--redo "plano_03*"` | Repite planos terminados. La salida anterior pasa a `replaced/` |
 | `--redo-changed` | Lo mismo, pero solo con los planos terminados cuyo archivo de entrada cambió |
+| `--watch` | No termina: espera planos nuevos y los renderiza, hasta que se detiene |
 | `--status` | Solo escribe el estado de la cola en JSON, también mientras funciona |
 | `--model MatAnyone2` | Usa otro modelo de matting en todos los planos |
 
@@ -84,6 +85,58 @@ detiene. La primera vez pide la carpeta de RotoRenderQueue y el `config.yaml`, c
 `projects` o `mixed`. La cola sigue aunque se cierre Sammie. Se inicia con `--redo-changed`, así que
 un proyecto terminado que se añade otra vez se renderiza de nuevo, y su salida anterior pasa a
 `replaced/`.
+
+## Varios equipos
+
+Con una carpeta compartida (NFS, SMB o cualquier otra), las estaciones solo preparan los planos y
+otras máquinas los renderizan. La misma carpeta sirve para un solo equipo, para varias estaciones con
+una máquina de render y para varias máquinas que se reparten el trabajo.
+
+No hay ningún servicio de red: todo se hace con archivos en esa carpeta. Quien pueda escribir en ella
+puede cambiar la cola, así que dé acceso solo a su equipo de trabajo.
+
+### Máquina de render
+
+Necesita Linux, este repositorio y un Sammie-Roto-2 con `sammie/headless.py`.
+
+```bash
+cp worker.example.es.yaml worker.yaml   # después cambie las rutas
+./.venv/bin/python roto_render_queue/worker.py --config worker.yaml --create   # solo una vez, con la carpeta vacía
+./.venv/bin/python roto_render_queue/worker.py --config worker.yaml
+```
+
+Espera trabajos hasta que se detiene; con `--once` termina cuando no quedan. Para que arranque con el
+equipo, use [scripts/roto-render-worker.service](scripts/roto-render-worker.service).
+
+| Clave | Significado |
+| --- | --- |
+| `jobs_dir` | La carpeta compartida, con la ruta que tiene en esta máquina |
+| `work_dir` | Carpeta local para los temporales. Una distinta por cada programa que renderiza |
+| `name` | Nombre que muestra Sammie |
+| `models`, `max_resolution` | Lo que puede renderizar esta máquina. El resto queda para otras |
+| `output_dir` | Dónde van los mattes. Por defecto, junto a cada trabajo en la carpeta compartida |
+
+Para añadir máquinas, repita lo mismo en cada una con la misma carpeta compartida, sin `--create`.
+
+### Estaciones
+
+En [este Sammie-Roto-2](https://github.com/c4p0/Sammie-Roto-2/tree/feat/text-search), elija **Queue >
+Queue Settings > Send to the render machines of a shared folder**. Ahí no hace falta RotoRenderQueue.
+
+- **Add to Queue** copia el proyecto a la carpeta compartida. Dos planos con el mismo nombre no se pisan.
+- **Queue Status** muestra los planos de todos y las máquinas, y permite cancelar, repetir, dar
+  prioridad, borrar y pausar.
+
+### Qué pasa si algo falla
+
+- **Se detiene una máquina** de forma ordenada: su plano vuelve a la cola en el momento.
+- **Una máquina se cae**: tras 3 minutos sin noticias, otra que esté libre empieza el plano de nuevo.
+  Si es la única, lo hace al volver. Un plano que queda a medias 3 veces se marca como fallido.
+- **Falla la red**: la máquina sigue renderizando y entrega el resultado cuando vuelve. Si otra tomó
+  el plano mientras tanto, solo se conserva un resultado.
+- **Los relojes de los equipos no coinciden**: no importa.
+
+Los trabajos terminados siguen en la carpeta compartida, con sus proyectos, hasta que alguien los borra.
 
 ## Qué entra
 

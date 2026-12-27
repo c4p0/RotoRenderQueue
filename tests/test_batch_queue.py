@@ -28,6 +28,14 @@ FAKE_SAMMIE = ROOT / "tests" / "fixtures" / "fake_sammie"
 queue.SETTLE_SECONDS = 0.2
 
 
+def wait_until(condition, seconds=15):
+    deadline = time.monotonic() + seconds
+    while not condition():
+        if time.monotonic() > deadline:
+            raise AssertionError("It took too long")
+        time.sleep(0.02)
+
+
 def write_png(
     path: Path,
     width: int = 64,
@@ -296,6 +304,33 @@ class ModesAndManualSelectionTests(unittest.TestCase):
                          queue.hash_file(fixture.projects / "b.sammie"))
         self.assertEqual(self.counts(self.batch().run()), (0, 3, 0, 0))
 
+    def test_watch_goes_on_with_new_clips_and_after_errors(self):
+        self.fixture("a.sammie", mode="projects")
+        done = self.queue.outputs
+        batch = self.batch(watch=True)
+        errors = []
+        with mock.patch.multiple(queue, WATCH_SECONDS=0.05, WATCH_RETRY_SECONDS=0.05):
+            thread = threading.Thread(target=lambda: self.assertRaises(queue.InterruptedRun, batch.run))
+            thread.start()
+            wait_until(lambda: (done / "queue_summary.md").exists())
+            runs = batch.state.data["queue"]["run_id"]
+            time.sleep(0.4)
+            self.assertEqual(batch.state.data["queue"]["run_id"], runs)  # Waiting does not write anything
+            link = self.queue.projects / "link.sammie"
+            with mock.patch.object(batch.logger, "error", lambda *args: errors.append(args)):
+                link.symlink_to("a.sammie")
+                wait_until(lambda: errors)
+                time.sleep(0.3)
+                self.assertEqual(len(errors), 1)
+                link.unlink()
+            (self.queue.projects / "b.sammie").write_bytes(b"b")
+            wait_until(lambda: (done / "b" / "report.txt").exists()
+                       and batch.state.data["queue"]["terminal_state"] == "complete")
+            batch.stop_event.set()
+            thread.join(10)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(self.record("a.sammie")["attempts"], 1)
+
     def test_only_also_applies_to_the_clips_added_while_rendering(self):
         fixture = self.fixture("a.sammie")
         with self.while_rendering(lambda: (fixture.projects / "z.sammie").write_bytes(b"new")):
@@ -482,10 +517,11 @@ class LanguageTests(unittest.TestCase):
         self.addCleanup(messages.set_language, "en")
 
     def test_every_message_has_a_spanish_version_with_the_same_values(self):
-        tree = ast.parse((ROOT / "roto_render_queue" / "main.py").read_text(encoding="utf-8"))
         calls = [
-            node for node in ast.walk(tree)
-            if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "tr"
+            node for name in ("main.py", "worker.py", "job_folder.py")
+            for node in ast.walk(ast.parse((ROOT / "roto_render_queue" / name).read_text(encoding="utf-8")))
+            if isinstance(node, ast.Call) and getattr(node.func, "id", "") in ("tr", "JobFolderError")
+            and isinstance(node.args[0], ast.Constant)  # The worker translates the errors of JobFolderError
         ]
         self.assertGreater(len(calls), 100)
         used = set()

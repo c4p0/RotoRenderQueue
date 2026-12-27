@@ -1,0 +1,29 @@
+# For a machine that renders the jobs of a shared folder. Copy this file to worker.yaml and replace
+# the paths with absolute paths on that machine. En español: worker.example.es.yaml
+
+language: en  # Language of the messages: en, es
+
+# Shared folder where Sammie leaves the jobs. All the computers use the same one, each with its own path.
+jobs_dir: "/absolute/path/to/the-shared-folder"
+# Local and fast folder for the temporary files. Each program that renders needs its own.
+work_dir: "/absolute/path/to/the-temporary-files"
+# Sammie-Roto-2 with sammie/headless.py.
+sammie_path: "/absolute/path/to/Sammie-Roto-2"
+
+# Name shown in Sammie. Without it, the name of the computer.
+# name: "render-01"
+
+# Where the mattes go. null leaves them next to each job, in the shared folder, so every station
+# can open them. With another folder, each job gets its own inside, and it has to exist already.
+output_dir: null
+
+# One or more: combined, separate, exr
+outputs: [combined]
+
+# What this machine can render. The rest is left for others.
+models: []         # Empty: all. Or some of VideoMaMa, MatAnyone, MatAnyone2, MatAnyone-E
+max_resolution: 0  # Highest matting resolution (shortest side), for cards with less memory. 0: no limit
+
+job_retries: 1
+stall_timeout: 1800  # Seconds without news from Sammie before it is considered stuck
+log_file: "render_worker.log"

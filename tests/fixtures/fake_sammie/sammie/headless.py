@@ -96,7 +96,8 @@ def main():
         marker.write_text("first attempt failed", encoding="utf-8")
         finish(1, status="error", reason="Synthetic retryable failure")
 
-    write_rgb_matte_png(Path(job["preview_path"]), 0)
+    if "preview_path" in job:
+        write_rgb_matte_png(Path(job["preview_path"]), 0)
     points = job.get("points")
     if (name.startswith(("nobody", "skip", "window-closed", "broken", "die"))) and not points:
         found = [{"frame": 0, "object_id": 0, "positive": True, "x": 1, "y": 2}] if name == "nobody2" else []

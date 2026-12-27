@@ -66,6 +66,7 @@ Other options:
 | `--only "scene_03/*"` | Uses only the clips that match |
 | `--redo "shot_03*"` | Renders finished clips again. The previous output is moved to `replaced/` |
 | `--redo-changed` | The same, but only for the finished clips whose input file changed |
+| `--watch` | Does not end: waits for new clips and renders them, until it is stopped |
 | `--status` | Only prints the state of the queue as JSON, also while it runs |
 | `--model MatAnyone2` | Uses another matting model for all the clips |
 
@@ -84,6 +85,59 @@ it. The first time it asks for the folder of RotoRenderQueue and for `config.yam
 to be `projects` or `mixed`. The queue goes on if Sammie is closed. It starts with `--redo-changed`,
 so a finished project that is added again is rendered again, and its previous output goes to
 `replaced/`.
+
+## Several computers
+
+With a shared folder (NFS, SMB or any other), the stations only prepare the clips and other machines
+render them. The same folder works for one computer, for several stations with one render machine,
+and for several render machines that share the work.
+
+Nothing listens on the network: everything is done with files in that folder. Whoever can write in
+it can change the queue, so give access only to the team.
+
+### Render machine
+
+It needs Linux, this repository and a Sammie-Roto-2 with `sammie/headless.py`.
+
+```bash
+cp worker.example.yaml worker.yaml   # then change the paths
+./.venv/bin/python roto_render_queue/worker.py --config worker.yaml --create   # only once, with the folder empty
+./.venv/bin/python roto_render_queue/worker.py --config worker.yaml
+```
+
+It waits for jobs until it is stopped; with `--once` it ends when there are none. To start it with
+the computer, use [scripts/roto-render-worker.service](scripts/roto-render-worker.service).
+
+| Key | Meaning |
+| --- | --- |
+| `jobs_dir` | The shared folder, with the path that it has on this machine |
+| `work_dir` | Local folder for the temporary files. A different one for each program that renders |
+| `name` | Name shown in Sammie |
+| `models`, `max_resolution` | What this machine can render. The rest is left for others |
+| `output_dir` | Where the mattes go. By default, next to each job in the shared folder |
+
+For more render machines, repeat the same on each one with the same shared folder, without `--create`.
+
+### Stations
+
+In [this Sammie-Roto-2](https://github.com/c4p0/Sammie-Roto-2/tree/feat/text-search), choose **Queue >
+Queue Settings > Send to the render machines of a shared folder**. RotoRenderQueue is not needed there.
+
+- **Add to Queue** copies the project to the shared folder. Two clips with the same name do not collide.
+- **Queue Status** shows the clips of everybody and the machines, and can cancel, repeat, give
+  priority, delete and pause.
+
+### What happens if something fails
+
+- **A machine is stopped** in an orderly way: its clip goes back to the queue at once.
+- **A machine dies**: after 3 minutes without news, another one that is free starts its clip again.
+  If it is the only one, it does it when it comes back. A clip that is left halfway 3 times is
+  marked as failed.
+- **The network fails**: the machine goes on rendering and delivers the result when it comes back.
+  If another machine took the clip meanwhile, only one result is kept.
+- **The clocks of the computers differ**: it does not matter.
+
+The finished jobs stay in the shared folder, with their projects, until somebody deletes them.
 
 ## Input
 

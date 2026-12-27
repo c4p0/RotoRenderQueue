@@ -95,3 +95,10 @@ standard error and exits with `2`.
 - That the input has not changed during the render (SHA-256).
 - That Sammie is not silent for more than `stall_timeout` seconds. To cancel, it
   sends SIGTERM, waits 20 seconds and ends the whole process group with SIGKILL.
+
+## Folder of jobs
+
+The format of the shared folder is described at the top of
+[roto_render_queue/job_folder.py](roto_render_queue/job_folder.py). Sammie-Roto-2 has the same file in
+`sammie/job_folder.py`: a change has to be made in both, with another `VERSION` if the old one cannot
+read it.

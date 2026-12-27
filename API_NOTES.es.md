@@ -96,3 +96,10 @@ salida de errores y termina con `2`.
 - Que la entrada no haya cambiado durante el render (SHA-256).
 - Que Sammie no pase más de `stall_timeout` segundos en silencio. Al cancelar envía
   SIGTERM, espera 20 segundos y termina con SIGKILL a todo el grupo de procesos.
+
+## Carpeta de trabajos
+
+El formato de la carpeta compartida está descrito al principio de
+[roto_render_queue/job_folder.py](roto_render_queue/job_folder.py). Sammie-Roto-2 tiene el mismo archivo
+en `sammie/job_folder.py`: un cambio debe hacerse en los dos, con otra `VERSION` si la anterior no puede
+leerlo.

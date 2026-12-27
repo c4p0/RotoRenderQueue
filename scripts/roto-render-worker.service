@@ -1,0 +1,23 @@
+# Starts the render machine with the computer, also without a session. Change the two paths, and then:
+#   mkdir -p ~/.config/systemd/user && cp scripts/roto-render-worker.service ~/.config/systemd/user/
+#   systemctl --user enable --now roto-render-worker
+#   loginctl enable-linger
+# To see what it does: journalctl --user -u roto-render-worker -f
+[Unit]
+Description=RotoRenderQueue render machine
+
+[Service]
+WorkingDirectory=/absolute/path/to/RotoRenderQueue
+ExecStart=/absolute/path/to/RotoRenderQueue/.venv/bin/python roto_render_queue/worker.py --config worker.yaml
+Restart=on-failure
+RestartSec=30
+# 2: invalid configuration
+RestartPreventExitStatus=2
+# 130: stopped cleanly
+SuccessExitStatus=130
+# The program tells Sammie to stop by itself
+KillMode=mixed
+TimeoutStopSec=90
+
+[Install]
+WantedBy=default.target

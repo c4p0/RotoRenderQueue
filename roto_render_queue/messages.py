@@ -228,6 +228,36 @@ SPANISH = {
     "Manual selection finished. Clips still to look at: %d":
         "Selección manual terminada. Planos por mirar: %d",
     "Clips added while rendering: %d": "Planos añadidos durante el render: %d",
+    "The queue will try again: %s": "La cola volverá a intentarlo: %s",
+    "Waiting for new clips": "Esperando planos nuevos",
+    "the wait for new clips": "la espera de planos nuevos",
+    # Render machine
+    "The folder does not exist: {path}": "La carpeta no existe: {path}",
+    "This is not a folder of render jobs: {path}": "No es una carpeta de trabajos de render: {path}",
+    "A new folder of render jobs must be empty: {path}":
+        "Una carpeta nueva de trabajos de render debe estar vacía: {path}",
+    "The folder of render jobs is from another version ({version}): {path}":
+        "La carpeta de trabajos de render es de otra versión ({version}): {path}",
+    "The folder of render jobs cannot be used: {error}": "No se puede usar la carpeta de trabajos de render: {error}",
+    "jobs_dir and {name} cannot overlap": "jobs_dir y {name} no pueden solaparse",
+    "work_dir and output_dir cannot overlap": "work_dir y output_dir no pueden solaparse",
+    "models can only have: {names}": "models solo puede tener: {names}",
+    "Ready to receive jobs: {path}": "Lista para recibir trabajos: {path}",
+    "Render machine %s ready: %s": "Máquina de render %s lista: %s",
+    "The shared folder is available again": "La carpeta compartida vuelve a estar disponible",
+    "Waiting for the shared folder: %s": "Esperando la carpeta compartida: %s",
+    "The render machine was stopped": "Se detuvo la máquina de render",
+    "Taking a job that was left halfway=%s": "Se retoma un trabajo que quedó a medias=%s",
+    "It was left halfway {count} times. It may be what stops the render machines":
+        "Quedó a medias {count} veces. Puede que sea lo que detiene las máquinas de render",
+    "Job=%s sent by %s from %s": "Trabajo=%s enviado por %s desde %s",
+    "The job was deleted or taken by another machine, so this result is discarded=%s":
+        "Otra máquina tomó el trabajo o se borró, así que este resultado se descarta=%s",
+    "There is not enough space in {path}: {needed:.1f} GB are needed and there are {free:.1f} GB":
+        "No hay espacio suficiente en {path}: hacen falta {needed:.1f} GB y hay {free:.1f} GB",
+    "The project is not complete: {path}": "El proyecto no está completo: {path}",
+    "The result could not be delivered=%s: %s": "No se pudo entregar el resultado=%s: %s",
+    "Finished job=%s state=%s %s": "Trabajo terminado=%s estado=%s %s",
 }
 
 _spanish = False

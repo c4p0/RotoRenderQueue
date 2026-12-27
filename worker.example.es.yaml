@@ -1,0 +1,29 @@
+# Para una máquina que renderiza los trabajos de una carpeta compartida. Copie este archivo a
+# worker.yaml y cambie las rutas por rutas absolutas de esa máquina. In English: worker.example.yaml
+
+language: es  # Idioma de los mensajes: en, es
+
+# Carpeta compartida donde Sammie deja los trabajos. Todos los equipos usan la misma, cada uno con su ruta.
+jobs_dir: "/ruta/absoluta/a/la-carpeta-compartida"
+# Carpeta local y rápida para los archivos temporales. Cada programa que renderiza necesita la suya.
+work_dir: "/ruta/absoluta/a/los-temporales"
+# Sammie-Roto-2 con sammie/headless.py.
+sammie_path: "/ruta/absoluta/a/Sammie-Roto-2"
+
+# Nombre que muestra Sammie. Si falta, el nombre del equipo.
+# name: "render-01"
+
+# Dónde van los mattes. null los deja junto a cada trabajo, en la carpeta compartida, para que
+# cualquier estación los abra. En otra carpeta, que ya debe existir, cada trabajo tiene la suya.
+output_dir: null
+
+# Una o más: combined, separate, exr
+outputs: [combined]
+
+# Lo que puede renderizar esta máquina. El resto queda para otras.
+models: []         # Vacío: todos. O algunos de VideoMaMa, MatAnyone, MatAnyone2, MatAnyone-E
+max_resolution: 0  # Resolución máxima de matting (lado corto), para tarjetas con menos memoria. 0: sin límite
+
+job_retries: 1
+stall_timeout: 1800  # Segundos sin noticias de Sammie antes de darlo por bloqueado
+log_file: "render_worker.log"

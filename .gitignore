@@ -7,3 +7,5 @@ queue_state.json
 sammie_queue*.log
 estado_cola.json
 cola_sammie.log
+worker.yaml
+render_worker*.log
