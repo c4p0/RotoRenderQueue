@@ -55,5 +55,6 @@ exclude:
 
 job_retries: 1
 stall_timeout: 1800  # Segundos sin noticias de Sammie antes de darlo por bloqueado
+gpu_wait: 1800       # Segundos de espera a que otros programas liberen la memoria de la GPU. 0: no esperar
 state_file: "queue_state.json"
 log_file: "sammie_queue.log"

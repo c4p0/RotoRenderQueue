@@ -96,6 +96,21 @@ def main():
         marker.write_text("first attempt failed", encoding="utf-8")
         finish(1, status="error", reason="Synthetic retryable failure")
 
+    if name.startswith("oom") and not marker.exists():
+        # Always for "oom-always" and "oom-alone", and only the first time for the others
+        if name not in ("oom-always", "oom-alone"):
+            marker.touch()
+        free, own = ("100.00 MiB", "10.90 GiB") if name == "oom-alone" else ("164.56 MiB", "2.43 GiB")
+        error = (f"CUDA out of memory. Tried to allocate 124.00 MiB. GPU 0 has a total capacity of 11.55 GiB "
+                 f"of which {free} is free. Process 1 has 8.15 GiB memory in use. Including non-PyTorch "
+                 f"memory, this process has {own} memory in use.")
+        if job.get("output_dir"):
+            (Path(job["output_dir"]) / "combined").mkdir()  # left halfway
+        if name == "oom-log":  # Sammie only prints some errors
+            print(f"Error during matting: {error}", file=sys.stderr, flush=True)
+            error = "Matting failed. See the log."
+        finish(1, status="error", reason=error)
+
     if "preview_path" in job:
         write_rgb_matte_png(Path(job["preview_path"]), 0)
     points = job.get("points")

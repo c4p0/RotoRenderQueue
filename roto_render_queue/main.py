@@ -69,6 +69,10 @@ WATCH_SECONDS = 5  # Between two looks for new clips with --watch
 WATCH_RETRY_SECONDS = 30  # After an error with --watch
 MAX_LOOKS = 3  # Times that a run takes a clip whose file keeps changing
 CANCEL_TIMEOUT = 20.0
+GPU_CHECK_SECONDS = 10.0  # Between two looks at the free memory of the GPU
+GPU_CHECKS = 3            # Looks in a row with enough free memory before trying again
+OTHER_PROGRAMS_BYTES = 2**30     # With less in use by others, such as the desktop, waiting is useless
+MEMORY_MARGIN_BYTES = 512 * 2**20  # More free memory than there was when it ran out
 KILL_TIMEOUT = 5.0
 STATE_SCHEMA_VERSION = 3
 PREVIEW_DIR_NAME = "preview"
@@ -99,6 +103,10 @@ class InputChanged(QueueError):
     """The input is not the one that was looked at, so trying again with the same data is useless."""
 
 
+class GpuBusy(QueueError):
+    """Other programs kept the memory of the GPU for as long as it can be waited for."""
+
+
 @dataclass(frozen=True)
 class ClipOverride:
     pattern: str
@@ -122,6 +130,7 @@ class QueueConfig:
     model_override: str | None
     job_retries: int
     stall_timeout: float
+    gpu_wait: float
     state_file: Path
     log_file: Path
 
@@ -364,12 +373,12 @@ def load_config(config_path: Path, model_override: str | None = None) -> QueueCo
         data,
         {"input_dir", "output_dir", "sammie_path"} | (set() if mode == "projects" else for_videos),
         for_videos | {"language", "mode", "outputs", "exceptions", "exclude", "job_retries", "stall_timeout",
-         "state_file", "log_file"},
+         "gpu_wait", "state_file", "log_file"},
         "configuration",
     )
     data = {
         "selection": {}, "settings": {}, "outputs": ["combined"], "exceptions": [], "exclude": [],
-        "job_retries": 1, "stall_timeout": 1800,
+        "job_retries": 1, "stall_timeout": 1800, "gpu_wait": 1800,
         "state_file": "estado_cola.json" if old_names else "queue_state.json",
         "log_file": "cola_sammie.log" if old_names else "sammie_queue.log",
         **data,
@@ -431,6 +440,7 @@ def load_config(config_path: Path, model_override: str | None = None) -> QueueCo
         model_override=model_override,
         job_retries=_integer(data, "job_retries", allow_zero=True),
         stall_timeout=_number(data, "stall_timeout", allow_zero=False),
+        gpu_wait=_number(data, "gpu_wait", allow_zero=True),
         state_file=state_file,
         log_file=log_file,
     )
@@ -902,11 +912,93 @@ class SammieRunner:
         stop_event: threading.Event,
         on_step: Callable[[object, object], None] | None = None,
     ) -> dict[str, object]:
-        """Run the job and return its result, whatever its status. on_step gets the stage and percent."""
-        return self._run(
-            self._command("--cancel-on-eof"), job, stop_event, str(job["input"]),
-            self.config.stall_timeout, self._log_progress(on_step),
-        )
+        """
+        Run the job and return its result, whatever its status. on_step gets the stage and percent.
+        If other programs have the memory of the GPU, wait for it and run the job again.
+        """
+        deadline = None
+        while True:
+            log_start = self.log_path.stat().st_size if self.log_path.exists() else 0
+            result = self._run(
+                self._command("--cancel-on-eof"), job, stop_event, str(job["input"]),
+                self.config.stall_timeout, self._log_progress(on_step),
+            )
+            if result.get("status") != "error" or not self.config.gpu_wait:
+                return result
+            needed = self._missing_memory(str(result.get("reason")), log_start)
+            if needed is None:
+                return result
+            if deadline is None:
+                deadline = time.monotonic() + self.config.gpu_wait
+            self.logger.warning(
+                tr("The GPU is in use by other programs. Waiting for %.1f GiB of free memory for %s"),
+                needed / 2**30, job["input"],
+            )
+            if on_step is not None:
+                on_step("waiting_for_gpu", None)
+            self._wait_for_memory(needed, deadline, stop_event, str(job["input"]))
+            # What the failed run could have left
+            shutil.rmtree(str(job["session_dir"]), ignore_errors=True)
+            if "output_dir" in job:
+                shutil.rmtree(str(job["output_dir"]))
+                Path(str(job["output_dir"])).mkdir()
+
+    def _missing_memory(self, reason: str, log_start: int) -> int | None:
+        """
+        Free bytes to wait for, if the job failed because other programs were using the GPU.
+        None if it failed for another reason, or if it does not fit in the GPU by itself.
+        """
+        with self.log_path.open("rb") as log:  # Some errors of Sammie are only there
+            log.seek(log_start)
+            text = log.read().decode("utf-8", "replace") + "\n" + reason
+        errors = [line for line in text.splitlines() if "out of memory" in line.lower()]
+        if not errors:
+            return None
+
+        def size(pattern: str) -> int | None:
+            found = re.search(pattern.replace("SIZE", r"([\d.]+) (bytes|[KMGT]iB)"), errors[-1])
+            if found is None:
+                return None
+            return int(float(found[1]) * 1024 ** ("bytes", "KiB", "MiB", "GiB", "TiB").index(found[2]))
+
+        wanted = size("Tried to allocate SIZE")
+        total = size("total capacity of SIZE")
+        free = size("of which SIZE is free")
+        used = size("this process has SIZE memory in use")
+        if None in (wanted, total, free, used):
+            return 0  # Not even the first step was possible, so it is not known
+        if total - free - used < OTHER_PROGRAMS_BYTES:
+            return None
+        return used + free + max(wanted, MEMORY_MARGIN_BYTES)
+
+    def _free_memory(self) -> int | None:
+        """Free bytes in the GPU that Sammie uses, or None if it is not known."""
+        try:
+            done = subprocess.run(
+                [str(self.config.python), "-c", "import torch; print(torch.cuda.mem_get_info()[0])"],
+                cwd=self.config.sammie_root, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                timeout=CHECK_TIMEOUT, start_new_session=True,
+            )
+            return int(done.stdout)
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            return None  # Also when there is no memory to look
+
+    def _wait_for_memory(self, needed: int, deadline: float, stop_event: threading.Event, name: str) -> None:
+        """Wait until the memory is free, and stays free: some programs only release it for a moment."""
+        in_a_row = 0
+        while in_a_row < GPU_CHECKS:
+            pause = time.monotonic() + GPU_CHECK_SECONDS
+            while time.monotonic() < pause:
+                if stop_event.is_set():
+                    raise InterruptedRun(tr("Interrupted while processing {path}", path=name))
+                time.sleep(min(0.2, GPU_CHECK_SECONDS))
+            if time.monotonic() > deadline:
+                raise GpuBusy(tr(
+                    "The GPU did not have enough free memory in {seconds:g}s, because of other programs",
+                    seconds=self.config.gpu_wait,
+                ))
+            free = self._free_memory()
+            in_a_row = in_a_row + 1 if free is not None and free >= needed else 0
 
     def select(
         self,
@@ -1853,7 +1945,7 @@ class BatchQueue:
             )
             self._cleanup_attempt(attempt_root)
             self.state.update(project, staging_dir=None)
-            if review or isinstance(exc, InputChanged):
+            if review or isinstance(exc, (InputChanged, GpuBusy)):
                 raise
             raise QueueError(str(exc)) from exc
         finally:
@@ -2171,7 +2263,7 @@ class BatchQueue:
                         total_attempts,
                         exc,
                     )
-                    if isinstance(exc, InputChanged):
+                    if isinstance(exc, (InputChanged, GpuBusy)):
                         break
                     if attempt_index + 1 < total_attempts:
                         self.stop_event.wait(min(2 ** attempt_index, 30))

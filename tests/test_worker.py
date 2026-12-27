@@ -405,5 +405,16 @@ class SeveralMachinesTests(WorkerCase):
         self.assertIn("No es una carpeta de trabajos", done.stderr)
 
 
+class GpuMemoryTests(WorkerCase):
+    def test_waits_for_the_memory_of_the_gpu(self):
+        waits, gives_up = self.send("oom"), self.send("oom-always")
+        with (
+            mock.patch.object(queue.SammieRunner, "_free_memory", return_value=2**40),
+            mock.patch.object(queue, "GPU_CHECK_SECONDS", 0.01),
+        ):
+            self.worker(gpu_wait=1).run(once=True)
+        self.assertEqual((self.state(waits), self.state(gives_up)), ("completed", "failed"))
+
+
 if __name__ == "__main__":
     unittest.main()

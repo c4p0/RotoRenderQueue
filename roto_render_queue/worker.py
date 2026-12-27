@@ -53,6 +53,7 @@ class WorkerConfig:
     outputs: tuple[str, ...]
     job_retries: int
     stall_timeout: float
+    gpu_wait: float
     log_file: Path
 
 
@@ -73,12 +74,13 @@ def load_worker_config(config_path: Path) -> WorkerConfig:
     queue._check_keys(
         data, {"jobs_dir", "work_dir", "sammie_path"},
         {"language", "name", "output_dir", "models", "max_resolution", "outputs", "job_retries",
-         "stall_timeout", "log_file"},
+         "stall_timeout", "gpu_wait", "log_file"},
         "configuration",
     )
     data = {
         "name": platform.node() or "render", "output_dir": None, "models": [], "max_resolution": 0,
-        "outputs": ["combined"], "job_retries": 1, "stall_timeout": 1800, "log_file": "render_worker.log",
+        "outputs": ["combined"], "job_retries": 1, "stall_timeout": 1800, "gpu_wait": 1800,
+        "log_file": "render_worker.log",
         **data,
     }
     jobs_dir = queue._absolute_path(data, "jobs_dir")
@@ -113,6 +115,7 @@ def load_worker_config(config_path: Path) -> WorkerConfig:
         outputs=tuple(name for name in queue.OUTPUTS if name in outputs),
         job_retries=queue._integer(data, "job_retries", allow_zero=True),
         stall_timeout=queue._number(data, "stall_timeout", allow_zero=False),
+        gpu_wait=queue._number(data, "gpu_wait", allow_zero=True),
         log_file=queue._config_relative_path(data, "log_file", path.parent),
     )
 
@@ -429,7 +432,7 @@ class Worker:
                 raise
             except (OSError, QueueError) as exc:
                 self.logger.error(tr("Failed project=%s attempt=%d/%d: %s"), claim.job.id, number, total, exc)
-                if number == total:
+                if number == total or isinstance(exc, queue.GpuBusy):
                     raise
         raise AssertionError("unreachable")
 

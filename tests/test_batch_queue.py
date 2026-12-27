@@ -1017,6 +1017,66 @@ class FakeProcessIntegrationTests(unittest.TestCase):
             )
             self.assertTrue((fixture.outputs / "retry" / "report.txt").is_file())
 
+    def run_without_memory(self, name, free, gpu_wait=1800, stop_event=None):
+        """Run a clip that runs out of memory. free has the answers about the memory, and the last one repeats."""
+        folder = tempfile.TemporaryDirectory(prefix="sammie-queue-memory-")
+        self.addCleanup(folder.cleanup)
+        fixture = QueueFixture(Path(folder.name), project_names=(name,))
+        fixture.data["gpu_wait"] = gpu_wait
+        fixture.write_config()
+        config = queue.load_config(fixture.config_path)
+        looks, stages = [], []
+
+        def look(runner):
+            looks.append(free[min(len(looks), len(free) - 1)])
+            state = json.loads(config.state_file.read_text(encoding="utf-8"))
+            stages.append(state["projects"][name]["stage"])
+            if stop_event is not None:
+                stop_event.set()
+            return looks[-1]
+
+        with (
+            mock.patch.object(queue.SammieRunner, "_free_memory", look),
+            mock.patch.object(queue, "GPU_CHECK_SECONDS", 0.01),
+        ):
+            summary = queue.BatchQueue(config, self.logger(), stop_event or threading.Event()).run()
+        record = json.loads(config.state_file.read_text(encoding="utf-8"))["projects"][name]
+        self.assertEqual(set(stages) - {"waiting_for_gpu"}, set())
+        self.assertEqual(list((fixture.outputs / ".staging").iterdir()), [])
+        return summary, record, looks
+
+    def test_waits_for_the_memory_of_the_gpu_without_using_an_attempt(self):
+        gib = 2**30
+        for name in ("oom.sammie", "oom-log.sammie"):
+            with self.subTest(name=name):
+                # 2.43 + 0.16 + 0.5 GiB are needed. It was free for a moment, and then unknown
+                summary, record, looks = self.run_without_memory(
+                    name, [gib, 3 * gib, 4 * gib, 4 * gib, None, 4 * gib])
+                self.assertEqual((summary.completed, summary.failed), (1, 0))
+                self.assertEqual(record["attempts"], 1)
+                self.assertEqual(len(looks), 8)
+
+    def test_does_not_wait_for_memory_that_would_not_help(self):
+        for name, gpu_wait in (("oom-alone.sammie", 1800), ("oom-always.sammie", 0)):
+            with self.subTest(name=name):
+                summary, record, looks = self.run_without_memory(name, [2**40], gpu_wait)
+                self.assertEqual((summary.completed, summary.failed), (0, 1))
+                self.assertEqual((record["attempts"], looks), (2, []))
+                self.assertIn("out of memory", record["error"])
+
+    def test_the_wait_for_memory_ends_and_does_not_start_again(self):
+        for free in (0, 2**40):  # Never free, and free but it runs out of memory every time
+            with self.subTest(free=free):
+                summary, record, looks = self.run_without_memory("oom-always.sammie", [free], gpu_wait=1)
+                self.assertEqual((summary.completed, summary.failed), (0, 1))
+                self.assertEqual(record["attempts"], 1)
+                self.assertGreater(len(looks), 3)
+                self.assertIn("because of other programs", record["error"])
+
+    def test_the_wait_for_memory_can_be_interrupted(self):
+        with self.assertRaises(queue.InterruptedRun):
+            self.run_without_memory("oom-always.sammie", [0], stop_event=threading.Event())
+
     def test_sammie_results_have_negative_controls(self):
         for name, error in (
             ("invalid-size.mov", "positive total_frames, width and height"),

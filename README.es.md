@@ -215,6 +215,10 @@ relanzarla continúa por donde iba.
 Códigos de salida: `0` todo bien, `1` algún fallo, `2` configuración no válida, `3` hay
 planos por revisar, `130` interrumpida.
 
+Si un plano se queda sin memoria de GPU porque la usan otros programas, la cola espera hasta
+`gpu_wait` segundos (1800 por defecto) a que se libere y lo intenta otra vez. Si el plano no cabe
+ni con la GPU para él solo, falla sin esperar.
+
 ## Desde una versión anterior
 
 Las configuraciones con los primeros nombres de las claves, en español (`directorio_base`,

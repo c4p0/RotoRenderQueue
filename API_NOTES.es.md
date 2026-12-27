@@ -45,7 +45,10 @@ y, al final, uno `{"event": "result", "status": ...}`:
 - `complete` (código 0): `total_frames`, `width`, `height`, `frames_written`, `outputs`, `objects`,
   `selected_frame`, `source`, `settings`, `warnings`. Si se buscó un texto, también `points`.
 - `review` (3): la selección no está clara; `reason` explica por qué y `points` tiene lo encontrado. No se reintenta.
-- `error` (1): `reason`. Se reintenta `job_retries` veces.
+- `error` (1): `reason`. Se reintenta `job_retries` veces. Si la GPU se quedó sin memoria
+  mientras otros programas ocupaban 1 GiB o más, la cola espera antes hasta `gpu_wait` segundos a que la
+  memoria siga libre y repite el trabajo sin contarlo como reintento. La etapa es entonces
+  `waiting_for_gpu`. Si se acaba el tiempo, el plano falla sin más reintentos.
 - `cancelled` (130).
 
 La salida de error de Sammie va a `sammie_queue.sammie.log`, junto a `log_file`.

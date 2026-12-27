@@ -216,6 +216,10 @@ left off.
 Exit codes: `0` all good, `1` some failure, `2` invalid configuration, `3` there are
 clips to review, `130` interrupted.
 
+If a clip runs out of GPU memory because other programs are using it, the queue waits up to
+`gpu_wait` seconds (1800 by default) for the memory to be free, and tries again. If the clip does
+not fit even with the GPU for itself, it fails without waiting.
+
 ## Coming from an earlier version
 
 Configurations with the first key names, in Spanish (`directorio_base`, `seleccion`…), still

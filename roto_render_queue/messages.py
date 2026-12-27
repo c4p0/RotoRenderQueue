@@ -143,6 +143,10 @@ SPANISH = {
     "Still to review=%s: %s": "Sigue por revisar=%s: %s",
     "An existing output prevents processing=%s": "Salida existente impide procesar=%s",
     "To review=%s: %s": "Por revisar=%s: %s",
+    "The GPU is in use by other programs. Waiting for %.1f GiB of free memory for %s":
+        "Otros programas usan la GPU. Esperando %.1f GiB de memoria libre para %s",
+    "The GPU did not have enough free memory in {seconds:g}s, because of other programs":
+        "La GPU no tuvo suficiente memoria libre en {seconds:g}s, por el uso de otros programas",
     "Failed project=%s attempt=%d/%d: %s": "Falló el proyecto=%s intento=%d/%d: %s",
     "closing the queue": "el cierre de la cola",
     "Received signal %s; requesting a clean stop": "Recibida señal %s; solicitando parada ordenada",

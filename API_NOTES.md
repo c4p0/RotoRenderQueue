@@ -45,7 +45,10 @@ and, at the end, one `{"event": "result", "status": ...}`:
 - `complete` (code 0): `total_frames`, `width`, `height`, `frames_written`, `outputs`, `objects`,
   `selected_frame`, `source`, `settings`, `warnings`. If a text was searched, also `points`.
 - `review` (3): the selection is unclear; `reason` says why, and `points` has what was found. It is not retried.
-- `error` (1): `reason`. It is retried `job_retries` times.
+- `error` (1): `reason`. It is retried `job_retries` times. If the GPU ran out of memory
+  while other programs had 1 GiB of it or more, the queue first waits up to `gpu_wait` seconds for the
+  memory to stay free, and runs the job again without counting it as a retry. The stage is then
+  `waiting_for_gpu`. If the time runs out, the clip fails without more retries.
 - `cancelled` (130).
 
 Sammie's standard error goes to `sammie_queue.sammie.log`, next to `log_file`.
