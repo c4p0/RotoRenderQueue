@@ -91,6 +91,10 @@ detiene. La primera vez pide la carpeta de RotoRenderQueue y el `config.yaml`, c
 un proyecto terminado que se añade otra vez se renderiza de nuevo, y su salida anterior pasa a
 `replaced/`.
 
+![La ventana Render Queue con cuatro planos: uno terminado, uno por revisar, uno renderizando y uno en espera](docs/queue-status.png)
+
+**Queue > Queue Status** mientras la cola renderiza. La interfaz de Sammie está en inglés.
+
 ## Varios equipos
 
 Con una carpeta compartida (NFS, SMB o cualquier otra), las estaciones solo preparan los planos y

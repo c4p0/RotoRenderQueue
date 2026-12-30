@@ -91,6 +91,10 @@ to be `projects` or `mixed`. The queue goes on if Sammie is closed. It starts wi
 so a finished project that is added again is rendered again, and its previous output goes to
 `replaced/`.
 
+![The Render Queue window with four clips: one finished, one that needs review, one rendering and one waiting](docs/queue-status.png)
+
+**Queue > Queue Status** while the queue renders.
+
 ## Several computers
 
 With a shared folder (NFS, SMB or any other), the stations only prepare the clips and other machines
