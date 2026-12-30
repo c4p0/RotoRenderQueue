@@ -52,6 +52,12 @@ The main keys of `config.yaml` (`config.example.yaml` explains all of them):
 | `exceptions` | A different selection or settings for some clips |
 | `exclude` | Files to leave out |
 
+To refine the edges of the mattes, add `matany_refine: true` to `settings`. It works with
+`matany_model: MatAnyone2` or `MatAnyone-E`, and the other models ignore it. It needs the same optional
+install of Sammie as text search, and a copy of `render-queue` from December 30, 2026 or later: older ones
+reject the setting. It helps most with 1080p video, and matting takes several times longer. See
+[Refine edges](https://github.com/c4p0/Sammie-Roto-2/tree/render-queue#refine-edges-optional).
+
 The reasons and warnings that come from Sammie are always in English.
 
 ## Usage

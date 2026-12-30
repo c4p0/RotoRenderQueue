@@ -37,6 +37,7 @@ settings:
   grow: 18
   matany_model: VideoMaMa  # VideoMaMa, MatAnyone, MatAnyone2, MatAnyone-E
   matany_res: 1080
+  # matany_refine: true  # Refine the edges. Only MatAnyone2 and MatAnyone-E, and slower
 
 # Changes for some clips. The pattern is compared with the path inside input_dir and is
 # case-sensitive; * also includes subfolders. If several match, the last one wins.

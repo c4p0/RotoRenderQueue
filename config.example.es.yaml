@@ -37,6 +37,7 @@ settings:
   grow: 18
   matany_model: VideoMaMa  # VideoMaMa, MatAnyone, MatAnyone2, MatAnyone-E
   matany_res: 1080
+  # matany_refine: true  # Refinar los bordes. Solo MatAnyone2 y MatAnyone-E, y es más lento
 
 # Cambios para algunos planos. El patrón se compara con la ruta dentro de input_dir, con sus
 # mayúsculas; * también incluye subcarpetas. Si coinciden varias, gana la última.

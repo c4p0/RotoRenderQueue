@@ -52,6 +52,13 @@ Las claves principales de `config.yaml` (`config.example.es.yaml` las explica to
 | `exceptions` | Otra selección u otros ajustes para algunos planos |
 | `exclude` | Archivos que se dejan fuera |
 
+Para refinar los bordes de los mattes, añada `matany_refine: true` a `settings`. Funciona con
+`matany_model: MatAnyone2` o `MatAnyone-E`; los demás modelos lo ignoran. Necesita la misma instalación
+opcional de Sammie que la búsqueda por texto, y una copia de `render-queue` del 30 de diciembre de 2026 o
+posterior: las anteriores rechazan el ajuste. Ayuda sobre todo con vídeo 1080p, y el matting tarda varias
+veces más. Más información, en inglés, en
+[Refine edges](https://github.com/c4p0/Sammie-Roto-2/tree/render-queue#refine-edges-optional).
+
 Los motivos y avisos que da Sammie están siempre en inglés.
 
 ## Uso
