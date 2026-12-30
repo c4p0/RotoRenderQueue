@@ -21,14 +21,14 @@ Image: [Big Buck Bunny](https://peach.blender.org/), © 2008 Blender Foundation,
 Requirements:
 
 - Linux with Python 3.10+.
-- [This Sammie-Roto-2](https://github.com/c4p0/Sammie-Roto-2/tree/feat/text-search), the
-  `feat/text-search` branch of a fork. The original one does not have `sammie/headless.py` or
+- [This Sammie-Roto-2](https://github.com/c4p0/Sammie-Roto-2/tree/render-queue), the
+  `render-queue` branch of a fork. The original one does not have `sammie/headless.py` or
   `sammie/select_points.py`, which the queue needs. To select by text, answer yes to text search in
   its installer. Missing models are downloaded the first time.
 - This package's dependencies.
 
 ```bash
-git clone -b feat/text-search https://github.com/c4p0/Sammie-Roto-2.git
+git clone -b render-queue https://github.com/c4p0/Sammie-Roto-2.git
 bash Sammie-Roto-2/install.sh
 
 git clone https://github.com/c4p0/RotoRenderQueue.git
@@ -90,7 +90,7 @@ the same run.
 
 ### From Sammie
 
-The **Queue** menu of [this Sammie-Roto-2](https://github.com/c4p0/Sammie-Roto-2/tree/feat/text-search)
+The **Queue** menu of [this Sammie-Roto-2](https://github.com/c4p0/Sammie-Roto-2/tree/render-queue)
 adds the open project to the input folder, starts the queue, shows how each clip is going and stops
 it. The first time it asks for the folder of RotoRenderQueue and for `config.yaml`, whose `mode` has
 to be `projects` or `mixed`. The queue goes on if Sammie is closed. It starts with `--redo-changed`,
@@ -117,7 +117,7 @@ left out, with a message in its log, and the others go on.
 
 ### Render machine
 
-It needs Linux, this repository and [the same Sammie-Roto-2](https://github.com/c4p0/Sammie-Roto-2/tree/feat/text-search).
+It needs Linux, this repository and [the same Sammie-Roto-2](https://github.com/c4p0/Sammie-Roto-2/tree/render-queue).
 
 ```bash
 cp worker.example.yaml worker.yaml   # then change the paths
@@ -140,7 +140,7 @@ For more render machines, repeat the same on each one with the same shared folde
 
 ### Stations
 
-In [this Sammie-Roto-2](https://github.com/c4p0/Sammie-Roto-2/tree/feat/text-search), choose **Queue >
+In [this Sammie-Roto-2](https://github.com/c4p0/Sammie-Roto-2/tree/render-queue), choose **Queue >
 Queue Settings > Send to the render machines of a shared folder**. RotoRenderQueue is not needed there.
 
 - **Add to Queue** copies the project to the shared folder. Two clips with the same name do not collide.

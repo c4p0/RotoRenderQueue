@@ -21,14 +21,14 @@ Imagen: [Big Buck Bunny](https://peach.blender.org/), © 2008 Blender Foundation
 Requisitos:
 
 - Linux con Python 3.10+.
-- [Este Sammie-Roto-2](https://github.com/c4p0/Sammie-Roto-2/tree/feat/text-search), la rama
-  `feat/text-search` de un fork. El original no tiene `sammie/headless.py` ni
+- [Este Sammie-Roto-2](https://github.com/c4p0/Sammie-Roto-2/tree/render-queue), la rama
+  `render-queue` de un fork. El original no tiene `sammie/headless.py` ni
   `sammie/select_points.py`, que la cola necesita. Para seleccionar por texto, responda que sí a la
   búsqueda por texto en su instalador. Los modelos que falten se descargan la primera vez.
 - Las dependencias de este paquete.
 
 ```bash
-git clone -b feat/text-search https://github.com/c4p0/Sammie-Roto-2.git
+git clone -b render-queue https://github.com/c4p0/Sammie-Roto-2.git
 bash Sammie-Roto-2/install.sh
 
 git clone https://github.com/c4p0/RotoRenderQueue.git
@@ -90,7 +90,7 @@ procesan al final de la misma ejecución.
 
 ### Desde Sammie
 
-El menú **Queue** de [este Sammie-Roto-2](https://github.com/c4p0/Sammie-Roto-2/tree/feat/text-search)
+El menú **Queue** de [este Sammie-Roto-2](https://github.com/c4p0/Sammie-Roto-2/tree/render-queue)
 añade el proyecto abierto a la carpeta de entrada, inicia la cola, muestra cómo va cada plano y la
 detiene. La primera vez pide la carpeta de RotoRenderQueue y el `config.yaml`, cuyo `mode` debe ser
 `projects` o `mixed`. La cola sigue aunque se cierre Sammie. Se inicia con `--redo-changed`, así que
@@ -117,7 +117,7 @@ se omite, con un mensaje en su log, y los demás siguen.
 
 ### Máquina de render
 
-Necesita Linux, este repositorio y [el mismo Sammie-Roto-2](https://github.com/c4p0/Sammie-Roto-2/tree/feat/text-search).
+Necesita Linux, este repositorio y [el mismo Sammie-Roto-2](https://github.com/c4p0/Sammie-Roto-2/tree/render-queue).
 
 ```bash
 cp worker.example.es.yaml worker.yaml   # después cambie las rutas
@@ -140,7 +140,7 @@ Para añadir máquinas, repita lo mismo en cada una con la misma carpeta compart
 
 ### Estaciones
 
-En [este Sammie-Roto-2](https://github.com/c4p0/Sammie-Roto-2/tree/feat/text-search), elija **Queue >
+En [este Sammie-Roto-2](https://github.com/c4p0/Sammie-Roto-2/tree/render-queue), elija **Queue >
 Queue Settings > Send to the render machines of a shared folder**. Ahí no hace falta RotoRenderQueue.
 
 - **Add to Queue** copia el proyecto a la carpeta compartida. Dos planos con el mismo nombre no se pisan.
