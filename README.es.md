@@ -21,12 +21,18 @@ Imagen: [Big Buck Bunny](https://peach.blender.org/), © 2008 Blender Foundation
 Requisitos:
 
 - Linux con Python 3.10+.
-- Un Sammie-Roto-2 con `sammie/headless.py` y, para seleccionar a mano,
-  `sammie/select_points.py`. Para seleccionar por texto necesita la búsqueda por texto (el
-  instalador pregunta por ella). Los modelos que falten se descargan la primera vez.
+- [Este Sammie-Roto-2](https://github.com/c4p0/Sammie-Roto-2/tree/feat/text-search), la rama
+  `feat/text-search` de un fork. El original no tiene `sammie/headless.py` ni
+  `sammie/select_points.py`, que la cola necesita. Para seleccionar por texto, responda que sí a la
+  búsqueda por texto en su instalador. Los modelos que falten se descargan la primera vez.
 - Las dependencias de este paquete.
 
 ```bash
+git clone -b feat/text-search https://github.com/c4p0/Sammie-Roto-2.git
+bash Sammie-Roto-2/install.sh
+
+git clone https://github.com/c4p0/RotoRenderQueue.git
+cd RotoRenderQueue
 ./scripts/dependencies.sh --install
 cp config.example.es.yaml config.yaml   # y cambiar las rutas
 ```
@@ -104,9 +110,14 @@ una máquina de render y para varias máquinas que se reparten el trabajo.
 No hay ningún servicio de red: todo se hace con archivos en esa carpeta. Quien pueda escribir en ella
 puede cambiar la cola, así que dé acceso solo a su equipo de trabajo.
 
+Cada estación y cada máquina de render debe poder leer y escribir lo que las demás crean ahí. Si usan
+usuarios distintos, póngalos en el mismo grupo, asígnele la carpeta con `chmod 2775` y use
+`umask 002`; o monte la carpeta con el mismo usuario en todas. Un trabajo que una máquina no puede usar
+se omite, con un mensaje en su log, y los demás siguen.
+
 ### Máquina de render
 
-Necesita Linux, este repositorio y un Sammie-Roto-2 con `sammie/headless.py`.
+Necesita Linux, este repositorio y [el mismo Sammie-Roto-2](https://github.com/c4p0/Sammie-Roto-2/tree/feat/text-search).
 
 ```bash
 cp worker.example.es.yaml worker.yaml   # después cambie las rutas
@@ -162,6 +173,9 @@ Sobre cada tipo de archivo:
   `settings`, que `exceptions` puede cambiar para algunos planos.
 - Proyectos `.sammie`: usan sus puntos y sus ajustes guardados. Si no tienen puntos, se
   busca el texto, salvo en el modo `projects`. Solo cambian sus ajustes una excepción o `--model`.
+- Las carpetas ocultas y las papeleras no se miran. Las carpetas enlazadas no se siguen, y el log lo avisa.
+- Un archivo que no se puede usar, porque es un enlace, no se puede leer o su nombre no es UTF-8, queda
+  como fallido, y los demás se renderizan.
 - En el modo `mixed`, si un vídeo tiene al lado un `.sammie` con el mismo nombre, manda el proyecto.
 
 ## Planos por revisar
@@ -216,10 +230,13 @@ Cada plano tiene su carpeta, `<salidas>/<ruta del plano sin extensión>/`, con u
 Los frames van de `0000` en adelante. En la carpeta de salidas quedan también
 `queue_summary.md` y `queue_summary.json`.
 
-La cola nunca sobrescribe una salida. Un plano terminado se omite tras validar otra vez
-sus archivos. Si cambian su entrada, su selección o sus ajustes, use `--redo` para
+La cola nunca sobrescribe una salida. Un plano terminado se omite si sus archivos son los mismos, por
+su tamaño y fecha, y si no, se validan otra vez. Dos colas no pueden usar a la vez la misma carpeta de
+salidas. Si cambian su entrada, su selección o sus ajustes, use `--redo` para
 renderizarlo de nuevo. Ctrl+C detiene la cola de forma ordenada, y al
 relanzarla continúa por donde iba.
+
+Los logs se rotan a los 10 MB, y se conservan los tres últimos.
 
 Códigos de salida: `0` todo bien, `1` algún fallo, `2` configuración no válida, `3` hay
 planos por revisar, `130` interrumpida.

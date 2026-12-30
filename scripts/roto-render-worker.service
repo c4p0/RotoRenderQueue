@@ -17,6 +17,8 @@ RestartPreventExitStatus=2
 SuccessExitStatus=130
 # The program tells Sammie to stop by itself
 KillMode=mixed
+# The group of the shared folder can also write what this machine creates
+UMask=0002
 TimeoutStopSec=90
 
 [Install]

@@ -21,12 +21,18 @@ Image: [Big Buck Bunny](https://peach.blender.org/), © 2008 Blender Foundation,
 Requirements:
 
 - Linux with Python 3.10+.
-- A Sammie-Roto-2 that has `sammie/headless.py` and, to select by hand,
-  `sammie/select_points.py`. To select by text it needs text search installed (the
-  installer asks about it). Missing models are downloaded the first time.
+- [This Sammie-Roto-2](https://github.com/c4p0/Sammie-Roto-2/tree/feat/text-search), the
+  `feat/text-search` branch of a fork. The original one does not have `sammie/headless.py` or
+  `sammie/select_points.py`, which the queue needs. To select by text, answer yes to text search in
+  its installer. Missing models are downloaded the first time.
 - This package's dependencies.
 
 ```bash
+git clone -b feat/text-search https://github.com/c4p0/Sammie-Roto-2.git
+bash Sammie-Roto-2/install.sh
+
+git clone https://github.com/c4p0/RotoRenderQueue.git
+cd RotoRenderQueue
 ./scripts/dependencies.sh --install
 cp config.example.yaml config.yaml   # then change the paths
 ```
@@ -104,9 +110,14 @@ and for several render machines that share the work.
 Nothing listens on the network: everything is done with files in that folder. Whoever can write in
 it can change the queue, so give access only to the team.
 
+Every station and render machine has to be able to read and write what the others create there. If they
+use different users, put them in the same group, give the folder to it with `chmod 2775`, and use
+`umask 002`; or mount the folder with the same user everywhere. A job that a machine cannot use is
+left out, with a message in its log, and the others go on.
+
 ### Render machine
 
-It needs Linux, this repository and a Sammie-Roto-2 with `sammie/headless.py`.
+It needs Linux, this repository and [the same Sammie-Roto-2](https://github.com/c4p0/Sammie-Roto-2/tree/feat/text-search).
 
 ```bash
 cp worker.example.yaml worker.yaml   # then change the paths
@@ -163,6 +174,9 @@ About each kind of file:
   `settings`, which `exceptions` can change for some clips.
 - `.sammie` projects: they use their saved points and settings. If they have no points,
   the text is searched for, except in `projects` mode. Only an exception or `--model` changes their settings.
+- Hidden folders and recycle bins are not looked at. Linked folders are not followed, and the log says so.
+- A file that cannot be used, because it is a link, it cannot be read or its name is not UTF-8, is marked
+  as failed, and the others are rendered.
 - In `mixed` mode, if a video has a `.sammie` with the same name next to it, the project is used.
 
 ## Clips to review
@@ -217,10 +231,13 @@ Each clip has its own folder, `<output folder>/<clip path without extension>/`, 
 Frames are numbered from `0000`. The output folder also gets `queue_summary.md` and
 `queue_summary.json`.
 
-The queue never overwrites an output. A finished clip is skipped after its files are
-validated again. If its input, selection or settings change, use `--redo` to render it
+The queue never overwrites an output. A finished clip is skipped if its files are the same, by
+their size and date, and otherwise they are validated again. Two queues cannot use the same output
+folder at once. If its input, selection or settings change, use `--redo` to render it
 again. Ctrl+C stops the queue cleanly, and running it again continues where it
 left off.
+
+The logs are rotated at 10 MB, and the last three are kept.
 
 Exit codes: `0` all good, `1` some failure, `2` invalid configuration, `3` there are
 clips to review, `130` interrupted.
