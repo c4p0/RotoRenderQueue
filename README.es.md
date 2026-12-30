@@ -13,6 +13,11 @@ recortar, y se pueden combinar:
 - **A mano**: cuando el texto no funciona en un plano, la cola abre Sammie para
   seleccionarlo, un plano tras otro, y los renderiza todos después.
 
+![Un frame de un plano y, al lado, el matte del conejo](docs/example.jpg)
+
+Un frame y su matte, hecho por la cola con el texto `rabbit`, `objects: largest` y `grow: 0`.
+Imagen: [Big Buck Bunny](https://peach.blender.org/), © 2008 Blender Foundation, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/); se añadió el matte.
+
 Requisitos:
 
 - Linux con Python 3.10+.

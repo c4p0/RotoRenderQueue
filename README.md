@@ -13,6 +13,11 @@ to select, and they can be combined:
 - **By hand**: when the text does not work on a clip, the queue opens Sammie to select it,
   one clip after another, and renders them all later.
 
+![A frame of a clip and, next to it, the matte of the rabbit](docs/example.jpg)
+
+A frame and its matte, made by the queue with the text `rabbit`, `objects: largest` and `grow: 0`.
+Image: [Big Buck Bunny](https://peach.blender.org/), © 2008 Blender Foundation, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/); the matte was added.
+
 Requirements:
 
 - Linux with Python 3.10+.
