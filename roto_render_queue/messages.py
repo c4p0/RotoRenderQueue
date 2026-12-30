@@ -195,8 +195,8 @@ SPANISH = {
     "End UTC: `{time}`": "Fin UTC: `{time}`",
     "Total wall time: `{time}`": "Tiempo total de pared: `{time}`",
     "Accumulated processing time: `{time}`": "Tiempo acumulado de procesamiento: `{time}`",
-    "Projects: {found} discovered, {completed} completed, {recovered} recovered, {review} to review, {failed} failed, {interrupted} interrupted":
-        "Proyectos: {found} descubiertos, {completed} completados, {recovered} recuperados, {review} por revisar, {failed} fallidos, {interrupted} interrumpidos",
+    "Projects: {found} discovered, {completed} completed, {skipped} skipped, {recovered} recovered, {review} to review, {failed} failed, {interrupted} interrupted":
+        "Proyectos: {found} descubiertos, {completed} completados, {skipped} omitidos, {recovered} recuperados, {review} por revisar, {failed} fallidos, {interrupted} interrumpidos",
     "Frames in this run: {processed} processed, {reused} reused":
         "Frames en esta ejecución: {processed} procesados, {reused} reutilizados",
     "Validated frames now available: {available} of {expected} expected":
@@ -260,6 +260,20 @@ SPANISH = {
     "There is not enough space in {path}: {needed:.1f} GB are needed and there are {free:.1f} GB":
         "No hay espacio suficiente en {path}: hacen falta {needed:.1f} GB y hay {free:.1f} GB",
     "The project is not complete: {path}": "El proyecto no está completo: {path}",
+    "This job cannot be used, look at the permissions of its folder=%s: %s":
+        "Este trabajo no se puede usar, revise los permisos de su carpeta=%s: %s",
+    "This folder cannot be read, so its clips are left out: {error}":
+        "No se puede leer esta carpeta, así que se omiten sus planos: {error}",
+    "Linked folders are not followed, so its clips are left out: {path}":
+        "Las carpetas enlazadas no se siguen, así que se omiten sus planos: {path}",
+    "The name has characters that are not UTF-8. Rename it: {path}":
+        "El nombre tiene caracteres que no son UTF-8. Cámbielo: {path}",
+    "The input cannot be read: {error}": "No se puede leer la entrada: {error}",
+    "This clip is left out=%s: %s": "Se omite este plano=%s: %s",
+    "Another queue is using the output folder {path}: {error}":
+        "Otra cola está usando la carpeta de salidas {path}: {error}",
+    "The output folder cannot be locked, so do not use it with two queues at once: %s":
+        "No se puede bloquear la carpeta de salidas, así que no la use con dos colas a la vez: %s",
     "The result could not be delivered=%s: %s": "No se pudo entregar el resultado=%s: %s",
     "Finished job=%s state=%s %s": "Trabajo terminado=%s estado=%s %s",
 }

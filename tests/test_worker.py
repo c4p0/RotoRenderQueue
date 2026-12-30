@@ -318,6 +318,34 @@ class WorkerTests(WorkerCase):
         self.assertEqual((len(runs), promote.call_count), (1, worker.DELIVERY_ATTEMPTS))
         self.assertIn("space", self.job(job_id).status["error"])
 
+    @unittest.skipIf(os.geteuid() == 0, "root can read everything")
+    def test_a_job_without_permissions_does_not_stop_the_others(self):
+        closed, unreadable, good = (self.send(name) for name in ("closed", "unreadable", "good"))
+        folder = self.shared / "jobs" / closed
+        folder.chmod(0o555)
+        self.addCleanup(folder.chmod, 0o755)
+        (self.shared / "jobs" / unreadable / "job.json").chmod(0)
+        machine = self.worker()
+        self.assertEqual(sorted(machine.run(once=True)), ["completed", "failed", "failed"])
+        self.assertEqual(set(machine.left_out), {closed, unreadable})
+        self.assertEqual(self.state(good), "completed")
+        folder.chmod(0o755)
+        self.assertEqual(self.worker().run(once=True).count("completed"), 1)
+        self.assertEqual(self.state(closed), "completed")
+
+    def test_a_claim_that_cannot_be_written_is_given_back(self):
+        job = self.job(self.send("one"))
+        with mock.patch.object(job_folder, "write_json", side_effect=OSError(errno.ENOSPC, "full")):
+            with self.assertRaises(OSError):
+                self.jobs.claim(job, {"state": "running"})
+        self.assertEqual(self.state(job.id), "waiting")
+
+    def test_a_job_with_an_impossible_input_name_is_ignored(self):
+        path = self.shared / "jobs" / self.send("one") / "job.json"
+        for name in ("a\0b", ".."):
+            path.write_text(json.dumps({"input": name}), encoding="utf-8")
+            self.assertEqual(self.worker().run(once=True), [])
+
     def test_a_project_that_is_not_complete(self):
         job_id = self.send("good")
         self.job(job_id).input.write_bytes(b"go")

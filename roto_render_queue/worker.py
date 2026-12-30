@@ -203,6 +203,7 @@ class Worker:
         self.folder: job_folder.JobFolder | None = None
         self.current: str | None = None
         self.results: list[str] = []
+        self.left_out: dict[str, str] = {}  # Jobs that this machine cannot use, with the reason
         self._ended = threading.Event()
 
     def _load_id(self) -> str:
@@ -282,7 +283,10 @@ class Worker:
 
     def _take(self) -> Claim | None:
         """Take the first job that this machine can render."""
-        for job in self.folder.jobs():
+        jobs = self.folder.jobs()
+        for job_id, reason in self.folder.unreadable.items():
+            self._leave_out(job_id, reason)
+        for job in jobs:
             if self.stop_event.is_set():
                 return None
             abandoned = job.state == "running" and self._is_abandoned(job)
@@ -294,7 +298,13 @@ class Worker:
                 "state": "running", "worker": self.id, "worker_name": self.config.name,
                 "beat": uuid.uuid4().hex, "started_at": queue._now(),
             }
-            path = self.folder.claim(job, status)
+            try:
+                path = self.folder.claim(job, status)
+            except OSError as exc:
+                if not self.folder.reachable:
+                    raise
+                self._leave_out(job.id, str(exc))
+                continue
             if path is None:
                 continue  # Another machine was faster
             claim = Claim(self.folder, job, path, status, self.stop_event)
@@ -315,6 +325,14 @@ class Worker:
                 continue
             return claim
         return None
+
+    def _leave_out(self, job_id: str, reason: str) -> None:
+        """Go on with the other jobs. This one is tried again each time, but only told once."""
+        if self.left_out.get(job_id) != reason:
+            if job_id not in self.left_out:
+                self.results.append("failed")
+            self.left_out[job_id] = reason
+            self.logger.error(tr("This job cannot be used, look at the permissions of its folder=%s: %s"), job_id, reason)
 
     def _is_abandoned(self, job: job_folder.Job) -> bool:
         if job.status.get("worker") == self.id:

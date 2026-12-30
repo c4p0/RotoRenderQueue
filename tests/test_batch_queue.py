@@ -180,15 +180,33 @@ class ConfigAndDiscoveryTests(unittest.TestCase):
             self.assertEqual(projects[0].output_dir, fixture.outputs / "a" / "project")
             self.assertEqual(projects[1].output_dir, fixture.outputs / "b" / "project")
 
-    def test_scan_rejects_symlink_project_instead_of_leaving_the_census_vacuous(self):
-        with tempfile.TemporaryDirectory(prefix="sammie-queue-link-") as folder:
+    def test_scan_keeps_a_symlink_as_a_problem_instead_of_leaving_the_census_vacuous(self):
+        with tempfile.TemporaryDirectory(prefix="sammie-queue-symlink-") as folder:
             fixture = QueueFixture(Path(folder), project_names=("real/project.sammie",))
-            os.symlink(
-                fixture.projects / "real" / "project.sammie",
-                fixture.projects / "linked.sammie",
-            )
-            with self.assertRaisesRegex(queue.QueueError, "[Ss]ymlink"):
-                queue.discover_projects(queue.load_config(fixture.config_path))
+            os.symlink(fixture.projects / "real" / "project.sammie", fixture.projects / "link.sammie")
+            projects = queue.discover_projects(queue.load_config(fixture.config_path))
+            self.assertEqual([p.identifier for p in projects], ["link.sammie", "real/project.sammie"])
+            self.assertRegex(projects[0].problem, "Symlink")
+            self.assertIsNone(projects[1].problem)
+
+    def test_hidden_folders_and_recycle_bins_are_not_clips_and_linked_folders_are_told(self):
+        with tempfile.TemporaryDirectory(prefix="sammie-queue-hidden-") as folder:
+            fixture = QueueFixture(Path(folder), project_names=(
+                "a.mov", ".Trash-1000/files/deleted.mov", "$RECYCLE.BIN/old.mov", "day/.cache/b.mov", "day/c.mov"))
+            other = Path(folder) / "other"
+            other.mkdir()
+            (other / "d.mov").write_bytes(b"d")
+            os.symlink(other, fixture.projects / "linked")
+            warnings = []
+            projects = queue.discover_projects(queue.load_config(fixture.config_path), warnings.append)
+            self.assertEqual([p.identifier for p in projects], ["a.mov", "day/c.mov"])
+            self.assertEqual(len(warnings), 1)
+            self.assertIn("linked", warnings[0])
+
+    def test_a_name_with_brackets_is_also_a_pattern_of_itself(self):
+        self.assertTrue(queue._matches("shot[1].mov", ("shot[1].mov",)))
+        self.assertTrue(queue._matches("shot1.mov", ("shot[1].mov",)))
+        self.assertFalse(queue._matches("shot2.mov", ("shot[1].mov",)))
 
 
 class ModesAndManualSelectionTests(unittest.TestCase):
@@ -510,6 +528,175 @@ class ModesAndManualSelectionTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertTrue((fixture.outputs / "nobody2" / "report.txt").exists())
         self.assertTrue((fixture.outputs / "good" / "report.txt").exists())
+
+
+class RobustnessTests(unittest.TestCase):
+    """One bad file, or another queue, does not stop or damage the rest."""
+
+    setUp = ModesAndManualSelectionTests.setUp
+    fixture = ModesAndManualSelectionTests.fixture
+    batch = ModesAndManualSelectionTests.batch
+    counts = ModesAndManualSelectionTests.counts
+    record = ModesAndManualSelectionTests.record
+
+    def age(self, path, seconds=60):
+        """As if it had been written some time ago."""
+        then = time.time() - seconds
+        os.utime(path, (then, then))
+
+    def summary(self):
+        return json.loads((self.queue.outputs / "queue_summary.json").read_text(encoding="utf-8"))
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read everything")
+    def test_a_file_without_permission_only_fails_itself_and_watch_notices_the_permission(self):
+        fixture = self.fixture("a.mov", "b.mov", "c.mov")
+        (fixture.projects / "b.mov").chmod(0)
+        batch = self.batch()
+        self.assertEqual(self.counts(batch.run()), (2, 0, 1, 0))
+        self.assertIn("cannot be read", self.record("b.mov")["error"])
+        self.assertEqual(batch._new_inputs(set()), [])
+        (fixture.projects / "b.mov").chmod(0o644)
+        self.assertEqual([p.identifier for p in batch._new_inputs(set())], ["b.mov"])
+        self.assertEqual(self.counts(self.batch().run()), (1, 2, 0, 0))
+
+    def test_links_and_names_that_are_not_utf8_only_fail_themselves(self):
+        fixture = self.fixture("a.mov")
+        os.symlink("/nowhere.mov", fixture.projects / "link.mov")
+        with open(os.fsencode(fixture.projects) + b"/ni\xf1o.mov", "wb") as handle:
+            handle.write(b"x")
+        self.assertEqual(self.counts(self.batch().run()), (1, 0, 2, 0))
+        page = self.batch().preview()
+        self.assertEqual(page[1], 2)
+        clips = queue.queue_status(queue.load_config(fixture.config_path))["clips"]
+        self.assertEqual([(c["name"], c["status"]) for c in clips],
+                         [("a.mov", "completed"), ("link.mov", "failed"), ("ni\ufffdo.mov", "failed")])
+        json.dumps(clips, ensure_ascii=False).encode("utf-8")
+
+    def test_two_queues_cannot_use_the_same_output_folder(self):
+        fixture = self.fixture("a.mov")
+        first = self.batch()
+        rendering = fixture.outputs / ".staging" / "rendering"
+        rendering.mkdir(parents=True)
+        fixture.data["state_file"] = "another.json"
+        fixture.write_config()
+        with self.assertRaisesRegex(queue.QueueError, "using the output folder"):
+            self.batch()
+        self.assertTrue(rendering.exists())
+        first.process_lock.release()
+        self.assertEqual(self.counts(self.batch().run()), (1, 0, 0, 0))
+
+    def test_a_network_folder_without_locks_can_be_used(self):
+        self.fixture("a.mov")
+        real = queue.fcntl.flock
+
+        def flock(fd, operation):
+            if os.readlink(f"/proc/self/fd/{fd}").endswith(".queue.lock"):
+                raise OSError(errno.ENOLCK, "No locks available")
+            real(fd, operation)
+
+        with mock.patch.object(queue.fcntl, "flock", flock):
+            self.assertEqual(self.counts(self.batch().run()), (1, 0, 0, 0))
+
+    def test_two_configurations_can_share_the_state_file(self):
+        fixture = self.fixture("a.mov")
+        first = dict(fixture.data)
+        self.assertEqual(self.counts(self.batch().run()), (1, 0, 0, 0))
+        other = fixture.root / "other"
+        other.mkdir()
+        (other / "a.mov").write_bytes(b"another clip with the same name")
+        fixture.data = {**first, "input_dir": str(other), "output_dir": str(fixture.root / "other-outputs")}
+        fixture.write_config()
+        status = queue.queue_status(queue.load_config(fixture.config_path))
+        self.assertEqual(status["clips"][0]["status"], "pending")
+        self.assertEqual(self.counts(self.batch().run()), (1, 0, 0, 0))
+        self.assertEqual(self.counts(self.batch().run()), (0, 1, 0, 0))
+        fixture.data = first
+        fixture.write_config()
+        status = queue.queue_status(queue.load_config(fixture.config_path))
+        self.assertEqual(status["clips"][0]["status"], "completed")
+        self.assertEqual(self.counts(self.batch().run()), (0, 1, 0, 0))
+
+    def test_the_output_folder_can_be_moved(self):
+        fixture = self.fixture("a.mov")
+        self.batch().run()
+        moved = fixture.root / "moved"
+        fixture.outputs.rename(moved)
+        fixture.data["output_dir"] = str(moved)
+        fixture.write_config()
+        self.assertEqual(self.counts(self.batch().run()), (0, 1, 0, 0))
+
+    def test_files_of_the_system_do_not_spoil_a_finished_output(self):
+        fixture = self.fixture("a.mov")
+        self.batch().run()
+        (fixture.outputs / "a" / ".DS_Store").write_bytes(b"x")
+        (fixture.outputs / "a" / "combined" / "Thumbs.db").write_bytes(b"x")
+        self.assertEqual(self.counts(self.batch().run()), (0, 1, 0, 0))
+        (fixture.outputs / "a" / "combined" / "notes.txt").write_bytes(b"x")
+        self.assertEqual(self.counts(self.batch().run()), (0, 0, 1, 0))
+
+    def test_what_did_not_change_is_not_read_again(self):
+        fixture = self.fixture("a.mov")
+        self.age(fixture.projects / "a.mov")
+        self.batch().run()
+        with mock.patch.object(queue, "validate_sequence", side_effect=AssertionError), \
+                mock.patch.object(queue, "hash_file", side_effect=AssertionError):
+            self.assertEqual(self.counts(self.batch().run()), (0, 1, 0, 0))
+        frame = next((fixture.outputs / "a" / "combined").iterdir())
+        frame.write_bytes(b"damaged")
+        self.assertEqual(self.counts(self.batch().run()), (0, 0, 1, 0))
+        self.assertIn("Unreadable PNG", self.record("a.mov")["error"])
+        # The same size and another date
+        (fixture.projects / "a.mov").write_bytes((fixture.projects / "a.mov").read_bytes()[::-1])
+        self.assertEqual(self.counts(self.batch(redo_changed=True).run()), (0, 0, 1, 0))
+
+    def test_an_input_written_just_now_is_always_read(self):
+        self.fixture("a.mov")
+        self.batch().run()
+        with mock.patch.object(queue, "hash_file", side_effect=queue.hash_file) as hashed:
+            self.batch().run()
+        hashed.assert_called_once()
+
+    def test_json_that_is_not_an_object_is_an_error_of_the_clip(self):
+        fixture = self.fixture("a.mov", "b.mov")
+        script = fixture.sammie / "sammie" / "headless.py"
+        text = script.read_text(encoding="utf-8")
+        line = '    emit(event="progress", stage="loading", percent=0)\n'
+        self.assertIn(line, text)
+        script.write_text(text.replace(line, line + '    if name == "a":\n        print(123, flush=True)\n'))
+        fixture.data["job_retries"] = 0
+        fixture.write_config()
+        self.assertEqual(self.counts(self.batch().run()), (1, 0, 1, 0))
+        self.assertIn("Invalid message", self.record("a.mov")["error"])
+
+    def test_the_summary_counts_skipped_and_recovered_clips_and_not_the_pauses(self):
+        fixture = self.fixture("a.mov", "nobody.mov")
+        self.batch().run()
+        state_path = fixture.config_path.parent / "state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        hour = "2020-01-01T10:00:00+00:00"
+        # It stopped an instant after moving the output to its place, and an hour ago
+        state["projects"]["a.mov"].update(status="running", started_at=hour, frame_count=0, total_bytes=0)
+        state["queue"].update(terminal_state="running", started_at=hour, last_started_at=hour, wall_clock_before=0)
+        state["updated_at"] = "2020-01-01T10:00:05+00:00"
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        self.assertEqual(self.counts(self.batch().run()), (0, 1, 0, 1))
+        report = self.summary()
+        self.assertEqual((report["projects_skipped"], report["projects_recovered"]), (1, 1))
+        self.assertEqual(report["frames_available_current"], 3)
+        self.assertGreater(report["total_bytes"], 0)
+        self.assertTrue(5 <= report["wall_clock_seconds"] < 60, report["wall_clock_seconds"])
+        self.assertLess(self.record("a.mov")["processing_seconds"], 60)
+
+    def test_the_logs_are_rotated(self):
+        with tempfile.TemporaryDirectory(prefix="sammie-queue-logs-") as folder, \
+                mock.patch.object(queue, "LOG_BYTES", 10):
+            path = Path(folder) / "queue.log"
+            for number in range(6):
+                queue._rotate_log(path)
+                path.write_text(f"{number} is a long line")
+            self.assertEqual(sorted(p.name for p in Path(folder).iterdir()),
+                             ["queue.log", "queue.log.1", "queue.log.2", "queue.log.3"])
+            self.assertTrue((Path(folder) / "queue.log.1").read_text().startswith("4"))
 
 
 class LanguageTests(unittest.TestCase):
@@ -1176,7 +1363,7 @@ class FakeProcessIntegrationTests(unittest.TestCase):
             self.assertIn("Saved points", text)
             self.assertTrue((page.parent / "day" / "saved.sammie.jpg").is_file())
             self.assertFalse(config.state_file.exists())
-            self.assertEqual(sorted(p.name for p in fixture.outputs.iterdir()), [".staging", "preview"])
+            self.assertEqual(sorted(p.name for p in fixture.outputs.iterdir()), [".queue.lock", ".staging", "preview"])
             # Leaves the lock free for the render
             queue.BatchQueue(config, self.logger(), threading.Event()).process_lock.release()
 

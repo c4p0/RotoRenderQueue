@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import errno
 import fcntl
 import fnmatch
@@ -11,6 +12,7 @@ import hashlib
 import html
 import json
 import logging
+import logging.handlers
 import math
 import os
 import queue as queues
@@ -81,6 +83,12 @@ OLD_REPORT_NAME = "reporte.txt"  # Still accepted in outputs that are already fi
 STAGING_DIR_NAME = ".staging"
 SELECTIONS_DIR_NAME = "selections"
 REPLACED_DIR_NAME = "replaced"
+RECYCLE_BINS = {"$recycle.bin", "#recycle", "@recycle", "@eadir"}  # Of Windows and of some network disks
+SYSTEM_FILES = {".ds_store", "thumbs.db", "ehthumbs.db", "desktop.ini", ".directory"}
+LOG_BYTES = 10 * 2**20  # Each log is rotated at this size
+OLD_LOGS = 3
+# Some file systems only keep the time of a change with a precision of 2 seconds
+TRUSTED_AGE_SECONDS = 3
 
 
 class QueueError(RuntimeError):
@@ -89,6 +97,10 @@ class QueueError(RuntimeError):
 
 class ConfigError(QueueError):
     """Invalid configuration."""
+
+
+class LockHeld(QueueError):
+    """Another instance is working."""
 
 
 class InterruptedRun(QueueError):
@@ -147,6 +159,7 @@ class Project:
     search: bool = True  # Search for the text if there are no points
     points: tuple[dict[str, object], ...] | None = None  # Selected by hand with --select
     points_input_hash: str | None = None
+    problem: str | None = None  # Why it cannot be used. It fails without stopping the others
 
     @property
     def is_project(self) -> bool:
@@ -456,7 +469,9 @@ def configure_logging(path: Path) -> logging.Logger:
     )
     console = logging.StreamHandler()
     console.setFormatter(formatter)
-    file_handler = logging.FileHandler(path, encoding="utf-8")
+    file_handler = logging.handlers.RotatingFileHandler(
+        path, maxBytes=LOG_BYTES, backupCount=OLD_LOGS, encoding="utf-8"
+    )
     file_handler.setFormatter(formatter)
     logger.addHandler(console)
     logger.addHandler(file_handler)
@@ -471,7 +486,7 @@ def _clip_options(
     # A project already has the settings it was prepared with
     settings = {} if is_project else dict(config.settings)
     for override in config.overrides:
-        if fnmatch.fnmatchcase(identifier, override.pattern):
+        if _matches(identifier, (override.pattern,)):
             selection.update(override.selection)
             settings.update(override.settings)
     if config.model_override is not None:
@@ -480,7 +495,8 @@ def _clip_options(
 
 
 def _matches(identifier: str, patterns: tuple[str, ...]) -> bool:
-    return any(fnmatch.fnmatchcase(identifier, pattern) for pattern in patterns)
+    # The name itself also counts, because brackets have a meaning in a pattern
+    return any(identifier == pattern or fnmatch.fnmatchcase(identifier, pattern) for pattern in patterns)
 
 
 def selection_path(config: QueueConfig, identifier: str) -> Path:
@@ -501,17 +517,62 @@ def load_selection(path: Path) -> tuple[tuple[dict[str, object], ...] | None, st
     return tuple(points), input_hash
 
 
-def discover_projects(config: QueueConfig) -> list[Project]:
+def _printable(text: object) -> str:
+    """The text without the bytes of a name that are not UTF-8, which cannot be written anywhere."""
+    return str(text).encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+
+
+def _is_system_file(path: Path) -> bool:
+    """Files that the system leaves in a folder when somebody looks at it."""
+    name = path.name.lower()
+    return name in SYSTEM_FILES or name.startswith(("._", ".nfs", ".fuse_hidden"))
+
+
+def _input_files(config: QueueConfig, warn: Callable[[str], None]) -> list[Path]:
+    """Every file of the input folder, without hidden folders or recycle bins."""
+    def on_error(exc: OSError) -> None:
+        if Path(exc.filename) == config.base_dir:
+            raise exc
+        warn(tr("This folder cannot be read, so its clips are left out: {error}", error=_printable(exc)))
+
+    files = []
+    for folder, folders, names in os.walk(config.base_dir, onerror=on_error):
+        folders[:] = [name for name in folders if not name.startswith(".") and name.lower() not in RECYCLE_BINS]
+        for name in folders:
+            path = Path(folder, name)
+            if path.is_symlink() and not _matches(path.relative_to(config.base_dir).as_posix(), config.exclude):
+                warn(tr("Linked folders are not followed, so its clips are left out: {path}", path=_printable(path)))
+        files += [Path(folder, name) for name in names if not name.startswith(".")]
+    return files
+
+
+def _input_problem(path: Path) -> str | None:
+    """Why a file cannot be used, or None if it can."""
+    if _printable(path) != str(path):
+        return tr("The name has characters that are not UTF-8. Rename it: {path}", path=_printable(path))
+    if path.is_symlink():
+        return tr("Symlink inputs are not allowed: {path}", path=path)
+    try:
+        path.stat()
+    except OSError as exc:
+        return tr("The input cannot be read: {error}", error=exc)
+    return None
+
+
+def discover_projects(config: QueueConfig, warn: Callable[[str], None] = lambda text: None) -> list[Project]:
+    """The clips of the input folder. warn gets what is left out."""
     candidates: dict[str, Path] = {}
-    for candidate in config.base_dir.rglob("*"):
+    problems: dict[str, tuple[Path, str]] = {}
+    for candidate in _input_files(config, warn):
         if candidate.suffix.lower() not in MODES[config.mode]:
             continue
         identifier = candidate.relative_to(config.base_dir).as_posix()
-        if candidate.name.startswith(".") or _matches(identifier, config.exclude):
+        if _matches(identifier, config.exclude):
             continue
-        if candidate.is_symlink():
-            raise QueueError(tr("Symlink inputs are not allowed: {path}", path=candidate))
-        if candidate.is_file():
+        problem = _input_problem(candidate)
+        if problem is not None:
+            problems[_printable(identifier)] = candidate, problem
+        elif candidate.is_file():
             candidates[identifier] = candidate
 
     # The saved project of a video is its selection made by hand, so it replaces the video
@@ -552,7 +613,11 @@ def discover_projects(config: QueueConfig) -> list[Project]:
                         clip=identifier, parent=outputs[parent],
                     )
                 )
-    return projects
+    for identifier, (path, problem) in problems.items():
+        relative_output = Path(identifier).with_suffix("")
+        if path.suffix.lower() == PROJECT_EXTENSION or relative_output not in saved:
+            projects.append(Project(identifier, path, config.output_base / relative_output, problem=problem))
+    return sorted(projects, key=lambda project: project.identifier)
 
 
 def hash_file(path: Path, stop_event: threading.Event | None = None) -> str:
@@ -581,7 +646,7 @@ def _atomic_write(path: Path, content: bytes) -> None:
 
 
 class StateStore:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, output_base: Path | None = None):
         self.path = path
         self.data: dict[str, object] = {
             "schema_version": STATE_SCHEMA_VERSION,
@@ -621,6 +686,9 @@ class StateStore:
             if not isinstance(loaded_map.get("projects"), dict):
                 raise QueueError(tr("Invalid projects in {path}", path=path))
             self.data = loaded_map
+        last_alive = self.data.get("updated_at")  # It is saved all the time while it renders
+        if output_base is not None:
+            self._use_output(str(output_base))
         queue = self.data.get("queue")
         if not isinstance(queue, dict):
             queue = {
@@ -636,8 +704,8 @@ class StateStore:
         recovery_time = _now()
         for record in self.projects.values():
             if isinstance(record, dict) and record.get("status") == "running":
-                elapsed = _elapsed_seconds(record.get("started_at"), recovery_time)
-                record["processing_seconds"] = self._processing_total(record, recovery_time)
+                elapsed = _elapsed_seconds(record.get("started_at"), last_alive)
+                record["processing_seconds"] = self._processing_total(record, last_alive)
                 if record.get("last_run_id") == queue.get("run_id"):
                     previous = record.get("processing_seconds_this_run", 0.0)
                     record["processing_seconds_this_run"] = round(
@@ -652,9 +720,32 @@ class StateStore:
             queue["terminal_state"] = "interrupted"
             queue["terminal_message"] = tr("The previous run was interrupted before it finished")
             queue["finished_at"] = recovery_time
+            queue["wall_clock_seconds"] = self._wall_clock(queue, last_alive)
             changed = True
         if changed:
             self.save()
+
+    def _use_output(self, output: str) -> None:
+        """
+        Two configurations can share this file, and their clips can have the same names, so the clips
+        of the other output folders are kept apart.
+        """
+        known = self.data.get("output_dir")
+        if isinstance(known, str) and known != output:
+            others = self.data.setdefault("other_outputs", {})
+            if not isinstance(others, dict):
+                raise QueueError(tr("Invalid projects in {path}", path=self.path))
+            others[known] = self.projects
+            # For a new one start from the same clips, because the folder may only have been moved
+            self.data["projects"] = others.pop(output, None) or copy.deepcopy(self.projects)
+        self.data["output_dir"] = output
+
+    @staticmethod
+    def _wall_clock(queue: dict[str, object], finished_at: object) -> float:
+        """Seconds of the run, without the time between an interruption and the next start."""
+        before = queue.get("wall_clock_before", 0.0)
+        before = before if isinstance(before, (int, float)) else 0.0
+        return round(before + _elapsed_seconds(queue.get("last_started_at"), finished_at), 6)
 
     @property
     def projects(self) -> dict[str, object]:
@@ -669,7 +760,7 @@ class StateStore:
         _atomic_write(self.path, encoded + b"\n")
 
     @staticmethod
-    def _processing_total(record: dict[str, object], finished_at: str) -> float:
+    def _processing_total(record: dict[str, object], finished_at: object) -> float:
         previous = record.get("processing_seconds", 0.0)
         total = previous if isinstance(previous, (int, float)) and not isinstance(previous, bool) else 0.0
         if record.get("status") == "running":
@@ -685,6 +776,9 @@ class StateStore:
             queue["started_at"] = now
             previous_run_id = queue.get("run_id", 0)
             queue["run_id"] = previous_run_id + 1 if isinstance(previous_run_id, int) else 1
+            queue["wall_clock_before"] = 0.0
+        else:
+            queue["wall_clock_before"] = queue.get("wall_clock_seconds", 0.0)
         queue["last_started_at"] = now
         queue["finished_at"] = None
         queue["terminal_state"] = "running"
@@ -700,9 +794,7 @@ class StateStore:
         queue["finished_at"] = finished_at
         queue["terminal_state"] = terminal_state
         queue["terminal_message"] = message
-        queue["wall_clock_seconds"] = round(
-            _elapsed_seconds(queue.get("started_at"), finished_at), 6
-        )
+        queue["wall_clock_seconds"] = self._wall_clock(queue, finished_at)
         queue["accumulated_processing_seconds"] = round(
             sum(
                 record.get("processing_seconds", 0.0)
@@ -738,7 +830,7 @@ class StateStore:
                 "previous": finished,
                 "status": "pending",
                 "attempts": 0,
-                "project_path": str(project.path),
+                "project_path": _printable(project.path),
                 "project_hash": project_hash,
                 "config_hash": project.fingerprint(),
                 "output_dir": str(project.output_dir),
@@ -826,8 +918,9 @@ class StateStore:
 
 
 class ProcessLock:
-    def __init__(self, state_file: Path):
+    def __init__(self, state_file: Path, private: bool = True):
         self.path = state_file.with_name(state_file.name + ".lock")
+        self.private = private  # Only this user can open it
         self.fd: int | None = None
 
     def acquire(self) -> None:
@@ -839,7 +932,7 @@ class ProcessLock:
             | getattr(os, "O_NOFOLLOW", 0)
         )
         try:
-            fd = os.open(self.path, flags, 0o600)
+            fd = os.open(self.path, flags, 0o600 if self.private else 0o666)
         except OSError as exc:
             raise QueueError(tr("The queue lock {path} cannot be opened: {error}", path=self.path, error=exc)) from exc
         try:
@@ -848,9 +941,12 @@ class ProcessLock:
                 raise QueueError(tr("The lock must be a regular file without hardlinks: {path}", path=self.path))
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
-            holder = os.pread(fd, 512, 0).decode("utf-8", errors="replace").strip()
+            try:
+                holder = os.pread(fd, 512, 0).decode("utf-8", errors="replace").strip()
+            except OSError:  # Some network folders do not let read what is locked
+                holder = ""
             os.close(fd)
-            raise QueueError(
+            raise LockHeld(
                 tr("Another instance holds the lock {path}", path=self.path)
                 + (f" ({holder})" if holder else "")
             ) from exc
@@ -859,7 +955,8 @@ class ProcessLock:
             raise
         try:
             lock_owner = json.dumps({"pid": os.getpid(), "started_at": _now()}).encode("utf-8")
-            os.fchmod(fd, 0o600)
+            if self.private:
+                os.fchmod(fd, 0o600)
             os.ftruncate(fd, 0)
             os.pwrite(fd, lock_owner + b"\n", 0)
             os.fsync(fd)
@@ -875,6 +972,45 @@ class ProcessLock:
         fcntl.flock(self.fd, fcntl.LOCK_UN)
         os.close(self.fd)
         self.fd = None
+
+
+class QueueLock:
+    """Protects the state file, and also the output folder, which other configurations can use."""
+
+    def __init__(self, config: QueueConfig, logger: logging.Logger):
+        self.config = config
+        self.logger = logger
+        self.state = ProcessLock(config.state_file)
+        self.output = ProcessLock(config.output_base / ".queue", private=False)
+
+    def acquire(self) -> None:
+        self.state.acquire()
+        try:
+            self.output.acquire()
+        except LockHeld as exc:
+            self.state.release()
+            raise LockHeld(tr(
+                "Another queue is using the output folder {path}: {error}",
+                path=self.config.output_base, error=exc,
+            )) from exc
+        except (OSError, QueueError) as exc:  # Some network folders do not have locks
+            self.logger.warning(
+                tr("The output folder cannot be locked, so do not use it with two queues at once: %s"), exc
+            )
+
+    def release(self) -> None:
+        self.output.release()
+        self.state.release()
+
+
+def _rotate_log(path: Path) -> None:
+    """Start another log if it is too big, and keep the last ones."""
+    if not path.exists() or path.stat().st_size < LOG_BYTES:
+        return
+    for number in range(OLD_LOGS, 0, -1):
+        older = path if number == 1 else path.with_name(f"{path.name}.{number - 1}")
+        if older.exists():
+            os.replace(older, path.with_name(f"{path.name}.{number}"))
 
 
 class SammieRunner:
@@ -899,6 +1035,8 @@ class SammieRunner:
                 start_new_session=True,
             )
             result = json.loads(done.stdout.splitlines()[-1])
+            if not isinstance(result, dict):
+                raise ValueError(result)
         except (OSError, subprocess.TimeoutExpired, ValueError, IndexError) as exc:
             raise QueueError(tr(
                 "Sammie cannot be run in {path}: {error}",
@@ -917,6 +1055,7 @@ class SammieRunner:
         If other programs have the memory of the GPU, wait for it and run the job again.
         """
         deadline = None
+        _rotate_log(self.log_path)
         while True:
             log_start = self.log_path.stat().st_size if self.log_path.exists() else 0
             result = self._run(
@@ -1007,6 +1146,7 @@ class SammieRunner:
         on_message: Callable[[dict[str, object]], None],
     ) -> dict[str, object]:
         """Open the window to select clips by hand, for as long as the person needs."""
+        _rotate_log(self.log_path)
         return self._run(
             self._command(module=SELECT_MODULE), job, stop_event, tr("the manual selection"),
             math.inf, on_message,
@@ -1108,6 +1248,8 @@ class SammieRunner:
             last_message = time.monotonic()
             try:
                 message = json.loads(line)
+                if not isinstance(message, dict):
+                    raise ValueError(message)
             except ValueError as exc:
                 raise QueueError(tr("Invalid message from Sammie: {line!r}", line=line[:200])) from exc
             if message.get("event") == "result":
@@ -1159,6 +1301,8 @@ def validate_sequence(
             raise InterruptedRun(tr("Interrupted while validating {path}", path=folder))
         if path.is_symlink() or not path.is_file():
             raise QueueError(tr("Irregular item in the output: {path}", path=path))
+        if _is_system_file(path):
+            continue
         if path.suffix.lower() != f".{extension}":
             raise QueueError(tr("Unexpected file in the {kind} output: {path}", kind=kind, path=path))
         files.append(path)
@@ -1233,7 +1377,9 @@ def validate_outputs(
     """Validate a clip's folders, one per output, and that there is nothing else."""
     if folder.is_symlink() or not folder.is_dir():
         raise QueueError(tr("The output is not a regular folder: {path}", path=folder))
-    found = {path.name for path in folder.iterdir()} - {REPORT_NAME, OLD_REPORT_NAME}
+    found = {
+        path.name for path in folder.iterdir() if not (_is_system_file(path) and path.is_file())
+    } - {REPORT_NAME, OLD_REPORT_NAME}
     if not outputs or found != set(outputs):
         raise QueueError(
             tr(
@@ -1249,6 +1395,21 @@ def validate_outputs(
         for name in outputs
     )
     return SequenceReport(expected_frames, total_bytes, expected_width, expected_height)
+
+
+def output_signature(folder: Path) -> str:
+    """Changes if any file of an output is added, deleted or written, without reading them."""
+    digest = hashlib.sha256()
+    for path in sorted(folder.rglob("*")):
+        if _is_system_file(path):
+            continue
+        metadata = path.lstat()
+        regular = stat.S_ISREG(metadata.st_mode)
+        digest.update(repr((
+            str(path.relative_to(folder)), stat.S_IFMT(metadata.st_mode),
+            (metadata.st_size, metadata.st_mtime_ns) if regular else None,
+        )).encode("utf-8", "surrogateescape"))
+    return digest.hexdigest()
 
 
 def validate_completed_output(
@@ -1516,7 +1677,7 @@ def write_queue_reports(
     failed = sum(record.get("status") == "failed" for _, record in records)
     interrupted = sum(record.get("status") == "interrupted" for _, record in records)
     review = sum(record.get("status") == "review" for _, record in records)
-    skipped = sum(record.get("recovered") is True for _, record in records)
+    recovered = sum(record.get("recovered") is True for _, record in records)
     frames_expected = sum(
         record.get("expected_frames", 0)
         for _, record in records
@@ -1524,6 +1685,11 @@ def write_queue_reports(
         and not isinstance(record.get("expected_frames"), bool)
     )
     run_id = state.data["queue"].get("run_id")
+    skipped = sum(
+        record.get("status") == "completed" and record.get("last_run_id") == run_id
+        and bool(record.get("frames_reused_this_run"))
+        for _, record in records
+    )
     frames_processed_this_run = sum(
         record.get("frames_processed_this_run", 0)
         for _, record in records
@@ -1593,6 +1759,7 @@ def write_queue_reports(
         "projects_discovered": len(records),
         "projects_completed": completed,
         "projects_skipped": skipped,
+        "projects_recovered": recovered,
         "projects_failed": failed,
         "projects_interrupted": interrupted,
         "projects_review": review,
@@ -1620,9 +1787,9 @@ def write_queue_reports(
         "- " + tr("Total wall time: `{time}`", time=_duration_text(report["wall_clock_seconds"])),
         "- " + tr("Accumulated processing time: `{time}`", time=_duration_text(processing_seconds)),
         "- " + tr(
-            "Projects: {found} discovered, {completed} completed, {recovered} recovered, "
+            "Projects: {found} discovered, {completed} completed, {skipped} skipped, {recovered} recovered, "
             "{review} to review, {failed} failed, {interrupted} interrupted",
-            found=len(records), completed=completed, recovered=skipped,
+            found=len(records), completed=completed, skipped=skipped, recovered=recovered,
             review=review, failed=failed, interrupted=interrupted,
         ),
         "- " + tr("Frames in this run: {processed} processed, {reused} reused",
@@ -1673,10 +1840,12 @@ class BatchQueue:
         self.config = config
         self.logger = logger
         self.stop_event = stop_event
-        self.process_lock = ProcessLock(config.state_file)
+        self.warned: set[str] = set()
+        self.unreadable: set[str] = set()  # Clips without permission, that somebody can give later
+        self.process_lock = QueueLock(config, logger)
         self.process_lock.acquire()
         try:
-            self.state = StateStore(config.state_file)
+            self.state = StateStore(config.state_file, config.output_base)
         except Exception:
             self.process_lock.release()
             raise
@@ -1716,8 +1885,13 @@ class BatchQueue:
             **({"points": list(project.points)} if project.points is not None else {}),
         }
 
+    def _warn_once(self, text: str) -> None:
+        if text not in self.warned:
+            self.warned.add(text)
+            self.logger.warning("%s", text)
+
     def _discover(self) -> list[Project]:
-        projects = discover_projects(self.config)
+        projects = discover_projects(self.config, self._warn_once)
         return self._matching(projects, self.only) if self.only else projects
 
     @staticmethod
@@ -1731,6 +1905,8 @@ class BatchQueue:
         """Find at the start the configuration errors that would make clips fail."""
         checked = set()
         for project in projects:
+            if project.problem is not None:
+                continue
             key = json.dumps(
                 [project.is_project, project.points is None, project.selection, project.settings], sort_keys=True
             )
@@ -1747,7 +1923,7 @@ class BatchQueue:
                 ))
 
     def _clean_staging(self) -> None:
-        """The lock guarantees that nobody else uses this folder."""
+        """The lock of the output folder guarantees that nobody else uses this one."""
         self.staging_base.mkdir(parents=True, exist_ok=True)
         for path in self.staging_base.iterdir():
             self.logger.warning(tr("Cleaning interrupted staging: %s"), path)
@@ -1809,17 +1985,24 @@ class BatchQueue:
             )
             return "failed"
         try:
-            validate_completed_output(
-                project.output_dir,
-                record.get("expected_outputs") or [],
-                expected_frames,
-                expected_width,
-                expected_height,
-                self.stop_event,
-            )
+            signature = output_signature(project.output_dir)
+            # Reading every frame again takes minutes, so it is only done if some file is not the same
+            if record.get("status") != "completed" or record.get("output_signature") != signature:
+                report = validate_completed_output(
+                    project.output_dir,
+                    record.get("expected_outputs") or [],
+                    expected_frames,
+                    expected_width,
+                    expected_height,
+                    self.stop_event,
+                )
+                self.state.update(
+                    project, output_signature=signature,
+                    frame_count=report.frame_count, total_bytes=report.total_bytes,
+                )
         except InterruptedRun:
             raise
-        except QueueError as exc:
+        except (OSError, QueueError) as exc:
             self.state.update(
                 project,
                 status="failed",
@@ -1902,6 +2085,7 @@ class BatchQueue:
             validate_completed_output(
                 project.output_dir, outputs, total_frames, width, height, self.stop_event
             )
+            signature = output_signature(project.output_dir)
             self._cleanup_attempt(attempt_root)
             self._check_interrupted(tr("the final confirmation"))
             self.state.update(
@@ -1913,6 +2097,7 @@ class BatchQueue:
                 frame_count=report.frame_count,
                 total_bytes=report.total_bytes,
                 recovered=False,
+                output_signature=signature,
                 staging_dir=None,
                 frames_processed_this_run=report.frame_count,
                 frames_reused_this_run=0,
@@ -2006,7 +2191,7 @@ class BatchQueue:
         except InterruptedRun as exc:
             self._write_reports_safely("interrupted", str(exc))
             raise
-        except QueueError as exc:
+        except (OSError, QueueError) as exc:
             self._write_reports_safely("failed", str(exc))
             raise
 
@@ -2033,6 +2218,8 @@ class BatchQueue:
             image.unlink(missing_ok=True)
             session = self.staging_base / uuid.uuid4().hex
             try:
+                if project.problem is not None:
+                    raise QueueError(project.problem)
                 if self._outdated_points(project):
                     raise ReviewNeeded(tr("The input changed after selecting it by hand. Select it again"))
                 result = self.runner.run({
@@ -2040,7 +2227,7 @@ class BatchQueue:
                 }, self.stop_event)
             except InterruptedRun:
                 raise
-            except QueueError as exc:
+            except (OSError, QueueError) as exc:
                 result = {"status": "review" if isinstance(exc, ReviewNeeded) else "error", "reason": str(exc)}
             finally:
                 self._cleanup_attempt(session)
@@ -2172,6 +2359,7 @@ class BatchQueue:
             self.discovered_ids |= {project.identifier for project in projects}
             for project in projects:
                 self.seen[project.identifier] = _file_signature(project.path)
+                self.unreadable.discard(project.identifier)
                 looks[project.identifier] = looks.get(project.identifier, 0) + 1
             self._check_jobs(projects)
             redo = self._matching(projects, self.redo) if self.redo else []
@@ -2196,10 +2384,14 @@ class BatchQueue:
         while True:
             self._check_interrupted(tr("the queue"))
             projects = [
-                project for project in discover_projects(self.config)
+                project for project in discover_projects(self.config, self._warn_once)
                 if (not self.only or _matches(project.identifier, self.only))
                 and project.identifier not in ignored
-                and self.seen.get(project.identifier) != _file_signature(project.path)
+                and (
+                    project.identifier not in self.seen
+                    or self.seen[project.identifier] != _file_signature(project.path)
+                    or (project.identifier in self.unreadable and os.access(project.path, os.R_OK))
+                )
             ]
             now = time.time()
             if not any(0 <= now - _modified(project.path) < SETTLE_SECONDS for project in projects):
@@ -2210,9 +2402,27 @@ class BatchQueue:
         replaced = self.config.output_base / REPLACED_DIR_NAME / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         pending: list[tuple[Project, str, tuple[int, int] | None]] = []
         for project in projects:
-            signature = _file_signature(project.path)
-            project_hash = hash_file(project.path, self.stop_event)
+            try:
+                if project.problem is not None:
+                    raise QueueError(project.problem)
+                signature = _file_signature(project.path)
+                project_hash = self._known_hash(project, signature) or hash_file(project.path, self.stop_event)
+            except InterruptedRun:
+                raise
+            except (OSError, QueueError) as exc:
+                if isinstance(exc, PermissionError):
+                    self.unreadable.add(project.identifier)
+                error = tr("The input cannot be read: {error}", error=exc) if isinstance(exc, OSError) else str(exc)
+                self.state.prepare(project, "")
+                self.state.update(project, status="failed", error=error, finished_at=_now())
+                self.logger.error(tr("This clip is left out=%s: %s"), project.identifier, error)
+                outcomes[project.identifier] = "failed"
+                continue
             record = self.state.prepare(project, project_hash)
+            settled = signature is not None and time.time() - signature[0] / 1e9 > TRUSTED_AGE_SECONDS
+            self.state.update(
+                project, project_path=str(project.path), input_signature=list(signature) if settled else None,
+            )
             render_again = project in redo or (self.redo_changed and self._input_changed(record, project_hash))
             if self._outdated_points(project, project_hash) and (render_again or not project.output_dir.exists()):
                 self.state.update(
@@ -2269,6 +2479,19 @@ class BatchQueue:
                         self.stop_event.wait(min(2 ** attempt_index, 30))
             outcomes[project.identifier] = outcome
 
+    def _known_hash(self, project: Project, signature: tuple[int, int] | None) -> str | None:
+        """Hash of an input that was already read and has not been written since."""
+        record = self.state.projects.get(project.identifier)
+        for known in (record, record.get("previous") if isinstance(record, dict) else None):
+            if (
+                signature is not None and isinstance(known, dict)
+                and known.get("input_signature") == list(signature)
+                and known.get("project_path") == str(project.path)
+                and isinstance(known.get("project_hash"), str)
+            ):
+                return known["project_hash"] or None
+        return None
+
     @staticmethod
     def _input_changed(record: dict[str, object], project_hash: str) -> bool:
         """True if the finished output was rendered from another version of the input."""
@@ -2324,6 +2547,9 @@ def queue_status(config: QueueConfig) -> dict[str, object]:
                 tr("The state {path} cannot be read: {error}", path=config.state_file, error=exc)
             ) from exc
     records = data.get("projects")
+    if data.get("output_dir") not in (None, str(config.output_base)):  # The last run was for another folder
+        others = data.get("other_outputs")
+        records = others.get(str(config.output_base)) if isinstance(others, dict) else None
     records = records if isinstance(records, dict) else {}
     queue = data.get("queue")
     queue = queue if isinstance(queue, dict) else {}
@@ -2340,12 +2566,14 @@ def queue_status(config: QueueConfig) -> dict[str, object]:
             _modified(project.path) > datetime.fromisoformat(started).timestamp()
         ):
             status = "changed"  # The input is newer, so what is known is about another version
+        if project.problem is not None:
+            status = "failed"
         clips.append({
             "name": project.identifier,
             "status": status,
             "stage": record.get("stage") if status == "running" else None,
             "percent": record.get("percent") if status == "running" else None,
-            "error": record.get("error") if status in ("failed", "review") else None,
+            "error": project.problem or (record.get("error") if status in ("failed", "review") else None),
             "warnings": record.get("warnings") or [] if status == "completed" else [],
             "output_dir": str(project.output_dir),
         })
@@ -2466,8 +2694,8 @@ def main(argv: list[str] | None = None) -> int:
     except ConfigError as exc:
         logger.error("%s", exc)
         return 2
-    except QueueError as exc:
-        logger.error(tr("Queue aborted: %s"), exc)
+    except (OSError, QueueError) as exc:
+        logger.error(tr("Queue aborted: %s"), _printable(exc))
         return 1
     finally:
         signal.signal(signal.SIGINT, previous_sigint)
