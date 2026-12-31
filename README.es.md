@@ -252,6 +252,38 @@ Si un plano se queda sin memoria de GPU porque la usan otros programas, la cola 
 `gpu_wait` segundos (1800 por defecto) a que se libere y lo intenta otra vez. Si el plano no cabe
 ni con la GPU para él solo, falla sin esperar.
 
+## Cuándo renderiza
+
+Por defecto, cada plano empieza en cuanto termina el anterior. Con estas claves, de `config.yaml` o
+`worker.yaml`, puede esperar:
+
+| Clave | Significado |
+| --- | --- |
+| `only_when_idle: 15` | Solo tras 15 minutos sin teclado ni ratón, para un equipo en el que también se trabaja |
+| `render_hours: "20:00-07:00"` | Solo a esas horas del equipo |
+| `min_free_gb: 2` | Solo con ese espacio libre en los discos donde escribe. Por defecto, 2 |
+
+El plano que se está renderizando siempre termina, aunque alguien vuelva o acabe el horario: detenerlo
+perdería lo hecho. `--status` y las ventanas de Sammie dicen por qué espera la cola.
+
+`only_when_idle` necesita una sesión X11. Con Wayland, o si la sesión no se puede leer, el log avisa y la
+cola renderiza sin tenerlo en cuenta. El servicio de una máquina de render puede necesitar esto una vez,
+dentro de la sesión de escritorio: `systemctl --user import-environment DISPLAY XAUTHORITY`, y después
+volver a iniciarlo.
+
+### Si el equipo tiene un problema
+
+Antes de cada plano, la cola comprueba el espacio libre y, con una tarjeta NVIDIA, que la GPU funcione. Si
+no, Sammie seguiría con el procesador, que tarda horas. Si un plano falla, comprueba también que Sammie
+arranque. Cuando el problema es del equipo y no del plano, el plano no se marca como fallido:
+
+- **La cola de un solo equipo** se detiene con el motivo, y los planos esperan a la próxima ejecución. Con
+  `--watch`, vuelve a mirar cada minuto y sigue cuando se resuelve.
+- **Una máquina de render** devuelve su plano y no toma más hasta que se resuelva, así que los renderizan
+  las demás.
+
+Si el equipo falla 3 veces con el mismo plano, ese plano se marca como fallido.
+
 ## Desde una versión anterior
 
 Las configuraciones con los primeros nombres de las claves, en español (`directorio_base`,

@@ -252,6 +252,36 @@ If a clip runs out of GPU memory because other programs are using it, the queue 
 `gpu_wait` seconds (1800 by default) for the memory to be free, and tries again. If the clip does
 not fit even with the GPU for itself, it fails without waiting.
 
+## When it renders
+
+By default, a new clip starts as soon as the previous one ends. With these keys, of `config.yaml` or
+`worker.yaml`, it can wait:
+
+| Key | Meaning |
+| --- | --- |
+| `only_when_idle: 15` | Only after 15 minutes without keyboard or mouse, for a computer that somebody also works on |
+| `render_hours: "20:00-07:00"` | Only at these hours of the computer |
+| `min_free_gb: 2` | Only with this space free in the disks where it writes. 2 by default |
+
+The clip that is being rendered always ends, even if somebody comes back or the hours are over: stopping it
+would lose what is done. `--status` and the windows of Sammie tell why the queue waits.
+
+`only_when_idle` needs an X11 session. With Wayland, or if the session cannot be read, the log warns and the
+queue renders without looking at it. The service of a render machine may need this once, inside the desktop
+session: `systemctl --user import-environment DISPLAY XAUTHORITY`, and then to be started again.
+
+### If the computer has a problem
+
+Before each clip, the queue checks the free space and, with an NVIDIA card, that the GPU works. Otherwise
+Sammie would go on with the processor, which takes hours. If a clip fails, it also checks that Sammie runs.
+When the problem is the computer and not the clip, the clip is not marked as failed:
+
+- **The queue of one computer** stops with the reason, and the clips wait for the next run. With `--watch`,
+  it looks again every minute and goes on when it is solved.
+- **A render machine** gives its clip back and takes no more until it is solved, so the others render them.
+
+If the computer fails 3 times with the same clip, that clip is marked as failed.
+
 ## Coming from an earlier version
 
 Configurations with the first key names, in Spanish (`directorio_base`, `seleccion`…), still

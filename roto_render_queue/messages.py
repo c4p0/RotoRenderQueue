@@ -235,6 +235,19 @@ SPANISH = {
     "The queue will try again: %s": "La cola volverá a intentarlo: %s",
     "Waiting for new clips": "Esperando planos nuevos",
     "the wait for new clips": "la espera de planos nuevos",
+    # When this computer renders
+    '{key} must be like "20:00-07:00"': '{key} debe ser como "20:00-07:00"',
+    "The GPU does not answer": "La GPU no responde",
+    "The GPU does not work: {error}": "La GPU no funciona: {error}",
+    "There is little space in {path}: {free:.1f} GB free, and min_free_gb is {needed:g}":
+        "Queda poco espacio en {path}: {free:.1f} GB libres, y min_free_gb es {needed:g}",
+    "This computer can render again": "Este equipo ya puede volver a renderizar",
+    "It is not known whether somebody uses this computer, so only_when_idle does nothing: %s":
+        "No se puede saber si alguien usa este equipo, así que only_when_idle no hace nada: %s",
+    "It only renders from {hours}": "Solo renderiza de {hours}",
+    "Somebody is using this computer. It goes on after {minutes:g} minutes without keyboard or mouse":
+        "Alguien está usando este equipo. Seguirá tras {minutes:g} minutos sin teclado ni ratón",
+    "Waiting: %s": "En espera: %s",
     # Render machine
     "The folder does not exist: {path}": "La carpeta no existe: {path}",
     "This is not a folder of render jobs: {path}": "No es una carpeta de trabajos de render: {path}",

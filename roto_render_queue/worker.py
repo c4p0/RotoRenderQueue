@@ -21,10 +21,12 @@ import yaml
 if __package__:
     from . import job_folder
     from . import main as queue
+    from .availability import MAX_MACHINE_FAILURES, Availability
     from .messages import set_language, tr
 else:
     import job_folder
     import main as queue
+    from availability import MAX_MACHINE_FAILURES, Availability
     from messages import set_language, tr
 
 ConfigError, InterruptedRun, QueueError = queue.ConfigError, queue.InterruptedRun, queue.QueueError
@@ -54,6 +56,9 @@ class WorkerConfig:
     job_retries: int
     stall_timeout: float
     gpu_wait: float
+    only_when_idle: float
+    render_hours: str | None
+    min_free_gb: float
     log_file: Path
 
 
@@ -74,12 +79,12 @@ def load_worker_config(config_path: Path) -> WorkerConfig:
     queue._check_keys(
         data, {"jobs_dir", "work_dir", "sammie_path"},
         {"language", "name", "output_dir", "models", "max_resolution", "outputs", "job_retries",
-         "stall_timeout", "gpu_wait", "log_file"},
+         "stall_timeout", "gpu_wait", "log_file"} | set(queue.AVAILABILITY),
         "configuration",
     )
     data = {
         "name": platform.node() or "render", "output_dir": None, "models": [], "max_resolution": 0,
-        "outputs": ["combined"], "job_retries": 1, "stall_timeout": 1800, "gpu_wait": 1800,
+        "outputs": ["combined"], "job_retries": 1, "stall_timeout": 1800, "gpu_wait": 1800, **queue.AVAILABILITY,
         "log_file": "render_worker.log",
         **data,
     }
@@ -116,6 +121,9 @@ def load_worker_config(config_path: Path) -> WorkerConfig:
         job_retries=queue._integer(data, "job_retries", allow_zero=True),
         stall_timeout=queue._number(data, "stall_timeout", allow_zero=False),
         gpu_wait=queue._number(data, "gpu_wait", allow_zero=True),
+        only_when_idle=queue._number(data, "only_when_idle", allow_zero=True),
+        render_hours=queue._hours(data, "render_hours"),
+        min_free_gb=queue._number(data, "min_free_gb", allow_zero=True),
         log_file=queue._config_relative_path(data, "log_file", path.parent),
     )
 
@@ -199,6 +207,12 @@ class Worker:
             raise
         self.runner = queue.SammieRunner(config, logger)
         self.staging = config.work_dir / "staging"
+        self.availability = Availability(
+            config.only_when_idle, config.render_hours, config.min_free_gb,
+            (config.work_dir, config.output_dir or config.jobs_dir),
+            self.runner.gpu_problem, self.runner.sammie_problem, logger,
+        )
+        self.waiting: dict[str, object] | None = None  # Why no job is taken now
         self.beats = job_folder.Beats()
         self.folder: job_folder.JobFolder | None = None
         self.current: str | None = None
@@ -244,8 +258,10 @@ class Worker:
                     continue
                 if claim is not None:
                     self._render(claim)
-                elif once:
+                elif once and self.waiting is None:
                     break
+                elif once and self.waiting["reason"] == "machine":
+                    raise QueueError(str(self.waiting["message"]))
                 else:
                     self.stop_event.wait(POLL_SECONDS)
             if self.stop_event.is_set():
@@ -272,6 +288,7 @@ class Worker:
             try:
                 job_folder.write_json(path, {
                     **self._information(), "state": state, "job": self.current, "beat": uuid.uuid4().hex,
+                    "waiting": None if self.current or ended else self.waiting,
                 })
             except OSError:
                 pass  # The network folder is not there now
@@ -281,8 +298,18 @@ class Worker:
 
     # ---- Choosing ----
 
+    def _is_available(self, about_to_render: bool) -> bool:
+        waiting = self.availability.waiting(about_to_render)
+        if waiting != self.waiting:
+            self.waiting = waiting
+            if waiting is not None:
+                self.logger.warning(tr("Waiting: %s"), waiting["message"])
+        return waiting is None
+
     def _take(self) -> Claim | None:
-        """Take the first job that this machine can render."""
+        """Take the first job that this machine can render, if it can render now."""
+        if not self._is_available(about_to_render=False):
+            return None
         jobs = self.folder.jobs()
         for job_id, reason in self.folder.unreadable.items():
             self._leave_out(job_id, reason)
@@ -294,6 +321,8 @@ class Worker:
                 continue
             if self.folder.paused or not job_folder.accepts(self._information(), job.needs):
                 continue
+            if not self._is_available(about_to_render=True):
+                return None
             status = {
                 "state": "running", "worker": self.id, "worker_name": self.config.name,
                 "beat": uuid.uuid4().hex, "started_at": queue._now(),
@@ -370,7 +399,15 @@ class Worker:
         except queue.ReviewNeeded as exc:
             self._finish(claim, state="review", error=str(exc))
         except (OSError, QueueError) as exc:
-            self._finish(claim, state="failed", error=str(exc))
+            # The space that it took does not count
+            shutil.rmtree(attempt, ignore_errors=True)
+            failures = job.status.get("machine_failures", 0) + 1
+            problem = str(exc) if isinstance(exc, queue.MachineProblem) else self.availability.look()
+            if problem is None or failures >= MAX_MACHINE_FAILURES:
+                self._finish(claim, state="failed", error=str(exc))
+            else:
+                # The job is not to blame, so it goes back to the queue for any machine that works
+                self._finish(claim, state="interrupted", error=problem, machine_failures=failures)
         finally:
             claim.close()
             self.current = None
@@ -450,6 +487,12 @@ class Worker:
                 raise
             except (OSError, QueueError) as exc:
                 self.logger.error(tr("Failed project=%s attempt=%d/%d: %s"), claim.job.id, number, total, exc)
+                for folder in (output, session):
+                    shutil.rmtree(folder, ignore_errors=True)
+                if not isinstance(exc, queue.GpuBusy) and (problem := self.availability.look({
+                    "input": str(project.path), "session_dir": str(session), "selection": None, "settings": {},
+                })):
+                    raise queue.MachineProblem(problem) from exc
                 if number == total or isinstance(exc, queue.GpuBusy):
                     raise
         raise AssertionError("unreachable")

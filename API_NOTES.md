@@ -86,6 +86,8 @@ standard error and exits with `2`.
 - `input_dir`, `output_dir`, `log_file`, `mode`: from the configuration.
 - `running`, `pid`: whether a queue is using this state file. `SIGTERM` stops it cleanly.
 - `state`: `pending`, `running`, `complete`, `review`, `failed` or `interrupted`, with a `message`.
+- `waiting`: while the queue runs but cannot start a clip, `reason` (`in_use`, `hours` or `machine`) and
+  `message`. Otherwise, `null`.
 - `clips`: a list with `name`, `status`, `stage` and `percent` (only while it renders), `error`,
   `warnings` and `output_dir`. `status` is `pending`, `running`, `completed`, `review`, `failed`,
   `interrupted` or `changed`: the input file is newer than what is known about it.
@@ -99,7 +101,17 @@ standard error and exits with `2`.
 - That Sammie is not silent for more than `stall_timeout` seconds. To cancel, it
   sends SIGTERM, waits 20 seconds and ends the whole process group with SIGKILL.
 
+## Checks of the computer
+
+Before each clip, and after one fails, the queue runs a short script with Sammie's Python that uses the GPU
+with PyTorch. It is left out without an NVIDIA card with its driver, with `CUDA_VISIBLE_DEVICES` empty or
+`-1`, with a PyTorch that is not for CUDA, and with the `force_cpu` setting of Sammie. After a failure, it
+also runs `--check` with the same job: if there is no answer, the problem is not the clip.
+
 ## Folder of jobs
+
+Each machine tells in `waiting`, inside its file of `workers/`, why it takes no jobs. A job that it gives back
+because of a problem of its own is left as `interrupted`, with the count in `machine_failures`.
 
 The format of the shared folder is described at the top of
 [roto_render_queue/job_folder.py](roto_render_queue/job_folder.py). Sammie-Roto-2 has the same file in

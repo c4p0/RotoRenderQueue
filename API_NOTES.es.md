@@ -87,6 +87,8 @@ salida de errores y termina con `2`.
 - `running`, `pid`: si hay una cola usando ese archivo de estado. `SIGTERM` la detiene de forma
   ordenada.
 - `state`: `pending`, `running`, `complete`, `review`, `failed` o `interrupted`, con un `message`.
+- `waiting`: mientras la cola funciona pero no puede empezar un plano, `reason` (`in_use`, `hours` o
+  `machine`) y `message`. Si no, `null`.
 - `clips`: lista con `name`, `status`, `stage` y `percent` (solo mientras renderiza), `error`,
   `warnings` y `output_dir`. `status` es `pending`, `running`, `completed`, `review`, `failed`,
   `interrupted` o `changed`: el archivo de entrada es más nuevo que lo que se sabe de él.
@@ -100,7 +102,17 @@ salida de errores y termina con `2`.
 - Que Sammie no pase más de `stall_timeout` segundos en silencio. Al cancelar envía
   SIGTERM, espera 20 segundos y termina con SIGKILL a todo el grupo de procesos.
 
+## Comprobaciones del equipo
+
+Antes de cada plano, y cuando uno falla, la cola ejecuta con el Python de Sammie un script corto que usa la
+GPU con PyTorch. Se omite si no hay una tarjeta NVIDIA con su driver, si `CUDA_VISIBLE_DEVICES` está vacía o
+es `-1`, con un PyTorch que no es para CUDA y con el ajuste `force_cpu` de Sammie. Tras un fallo ejecuta
+también `--check` con el mismo trabajo: si no hay respuesta, el problema no es el plano.
+
 ## Carpeta de trabajos
+
+Cada máquina dice en `waiting`, dentro de su archivo de `workers/`, por qué no toma trabajos. Un trabajo que
+devuelve por un problema propio queda como `interrupted`, con la cuenta en `machine_failures`.
 
 El formato de la carpeta compartida está descrito al principio de
 [roto_render_queue/job_folder.py](roto_render_queue/job_folder.py). Sammie-Roto-2 tiene el mismo archivo

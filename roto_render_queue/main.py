@@ -38,8 +38,10 @@ import numpy as np
 import yaml
 
 if __package__:
+    from .availability import MAX_MACHINE_FAILURES, Availability, parse_hours
     from .messages import set_language, tr
 else:
+    from availability import MAX_MACHINE_FAILURES, Availability, parse_hours
     from messages import set_language, tr
 
 
@@ -56,6 +58,7 @@ MODES = {  # Which inputs are used
     "auto": VIDEO_EXTENSIONS,
 }
 LANGUAGES = ("en", "es")
+AVAILABILITY = {"only_when_idle": 0, "render_hours": None, "min_free_gb": 2}  # When a computer renders, by default
 # Names in the first configurations, which were in Spanish
 OLD_KEYS = {
     "directorio_base": "input_dir", "directorio_salida_base": "output_dir", "ruta_sammie": "sammie_path",
@@ -76,6 +79,23 @@ GPU_CHECKS = 3            # Looks in a row with enough free memory before trying
 OTHER_PROGRAMS_BYTES = 2**30     # With less in use by others, such as the desktop, waiting is useless
 MEMORY_MARGIN_BYTES = 512 * 2**20  # More free memory than there was when it ran out
 KILL_TIMEOUT = 5.0
+# With the Python of Sammie. The last line is empty if the GPU works, or if Sammie does not use it
+GPU_SCRIPT = """
+import torch
+problem = ""
+try:
+    from sammie.settings_manager import get_settings_manager
+    force_cpu = get_settings_manager().get_app_setting("force_cpu", 0)
+except Exception:
+    force_cpu = False
+if torch.version.cuda and not force_cpu:
+    try:
+        torch.zeros(1, device="cuda")
+    except Exception as e:
+        if "out of memory" not in str(e).lower():  # other programs are using it, and that is waited for later
+            problem = str(e).strip().splitlines()[0] if str(e).strip() else type(e).__name__
+print("\\n" + problem)
+"""
 STATE_SCHEMA_VERSION = 3
 PREVIEW_DIR_NAME = "preview"
 REPORT_NAME = "report.txt"
@@ -119,6 +139,10 @@ class GpuBusy(QueueError):
     """Other programs kept the memory of the GPU for as long as it can be waited for."""
 
 
+class MachineProblem(QueueError):
+    """This computer cannot render now, so its clips have to wait instead of failing."""
+
+
 @dataclass(frozen=True)
 class ClipOverride:
     pattern: str
@@ -143,6 +167,9 @@ class QueueConfig:
     job_retries: int
     stall_timeout: float
     gpu_wait: float
+    only_when_idle: float
+    render_hours: str | None
+    min_free_gb: float
     state_file: Path
     log_file: Path
 
@@ -272,6 +299,13 @@ def _integer(mapping: dict[str, object], key: str, *, allow_zero: bool) -> int:
     return value
 
 
+def _hours(mapping: dict[str, object], key: str) -> str | None:
+    value = mapping[key]
+    if value is not None and (not isinstance(value, str) or parse_hours(value) is None):
+        raise ConfigError(tr('{key} must be like "20:00-07:00"', key=key))
+    return value
+
+
 def _absolute_path(mapping: dict[str, object], key: str) -> Path:
     path = Path(_string(mapping, key)).expanduser()
     if not path.is_absolute():
@@ -386,12 +420,12 @@ def load_config(config_path: Path, model_override: str | None = None) -> QueueCo
         data,
         {"input_dir", "output_dir", "sammie_path"} | (set() if mode == "projects" else for_videos),
         for_videos | {"language", "mode", "outputs", "exceptions", "exclude", "job_retries", "stall_timeout",
-         "gpu_wait", "state_file", "log_file"},
+         "gpu_wait", "state_file", "log_file"} | set(AVAILABILITY),
         "configuration",
     )
     data = {
         "selection": {}, "settings": {}, "outputs": ["combined"], "exceptions": [], "exclude": [],
-        "job_retries": 1, "stall_timeout": 1800, "gpu_wait": 1800,
+        "job_retries": 1, "stall_timeout": 1800, "gpu_wait": 1800, **AVAILABILITY,
         "state_file": "estado_cola.json" if old_names else "queue_state.json",
         "log_file": "cola_sammie.log" if old_names else "sammie_queue.log",
         **data,
@@ -454,6 +488,9 @@ def load_config(config_path: Path, model_override: str | None = None) -> QueueCo
         job_retries=_integer(data, "job_retries", allow_zero=True),
         stall_timeout=_number(data, "stall_timeout", allow_zero=False),
         gpu_wait=_number(data, "gpu_wait", allow_zero=True),
+        only_when_idle=_number(data, "only_when_idle", allow_zero=True),
+        render_hours=_hours(data, "render_hours"),
+        min_free_gb=_number(data, "min_free_gb", allow_zero=True),
         state_file=state_file,
         log_file=log_file,
     )
@@ -783,7 +820,13 @@ class StateStore:
         queue["finished_at"] = None
         queue["terminal_state"] = "running"
         queue["terminal_message"] = None
+        queue["waiting"] = None
         queue.setdefault("historical_frames_processed", 0)
+        self.save()
+
+    def set_waiting(self, waiting: dict[str, object] | None) -> None:
+        """Why no clip is being rendered, for --status."""
+        self.data["queue"]["waiting"] = waiting
         self.save()
 
     def finish_queue(self, terminal_state: str, message: str | None) -> dict[str, object]:
@@ -793,6 +836,7 @@ class StateStore:
         finished_at = _now()
         queue["finished_at"] = finished_at
         queue["terminal_state"] = terminal_state
+        queue["waiting"] = None
         queue["terminal_message"] = message
         queue["wall_clock_seconds"] = self._wall_clock(queue, finished_at)
         queue["accumulated_processing_seconds"] = round(
@@ -1013,6 +1057,21 @@ def _rotate_log(path: Path) -> None:
             os.replace(older, path.with_name(f"{path.name}.{number}"))
 
 
+def _uses_nvidia() -> bool:
+    """True if this computer has an NVIDIA card with its driver installed, so it is meant to be used."""
+    if os.environ.get("CUDA_VISIBLE_DEVICES", "0").strip() in ("", "-1"):
+        return False
+    if shutil.which("nvidia-smi") is None and not Path("/proc/driver/nvidia").exists():
+        return False
+    for device in Path("/sys/bus/pci/devices").glob("*"):
+        try:
+            if (device / "vendor").read_text().strip() == "0x10de" and (device / "class").read_text()[:4] == "0x03":
+                return True
+        except OSError:
+            continue
+    return False
+
+
 class SammieRunner:
     """Runs a sammie/headless.py job in its own process."""
 
@@ -1121,6 +1180,32 @@ class SammieRunner:
             return int(done.stdout)
         except (OSError, subprocess.TimeoutExpired, ValueError):
             return None  # Also when there is no memory to look
+
+    def gpu_problem(self) -> str | None:
+        """Why the GPU does not work, or None. Without it, Sammie would go on with the processor for hours."""
+        if not _uses_nvidia():
+            return None
+        try:
+            done = subprocess.run(
+                [str(self.config.python), "-c", GPU_SCRIPT], cwd=self.config.sammie_root, stdin=subprocess.DEVNULL,
+                capture_output=True, text=True, timeout=CHECK_TIMEOUT, start_new_session=True,
+            )
+        except subprocess.TimeoutExpired:
+            return tr("The GPU does not answer")
+        except OSError as exc:
+            return tr("Sammie could not be started: {error}", error=exc)
+        if done.returncode != 0:
+            return None  # It is not about the GPU. If Sammie does not run, it is known when a clip fails
+        problem = done.stdout.rstrip("\n").rsplit("\n", 1)[-1] if done.stdout.strip() else ""
+        return tr("The GPU does not work: {error}", error=problem) if problem else None
+
+    def sammie_problem(self, job: dict[str, object]) -> str | None:
+        """Why Sammie cannot be run at all, or None. That the job is not valid is not a problem of the computer."""
+        try:
+            self.check({**job, "detect_only": True})
+        except QueueError as exc:
+            return str(exc)
+        return None
 
     def _wait_for_memory(self, needed: int, deadline: float, stop_event: threading.Event, name: str) -> None:
         """Wait until the memory is free, and stays free: some programs only release it for a moment."""
@@ -1853,6 +1938,17 @@ class BatchQueue:
         self.staging_base = config.output_base / STAGING_DIR_NAME
         self.preview_base = config.output_base / PREVIEW_DIR_NAME
         self.discovered_ids: set[str] = set()
+        self.availability = Availability(
+            config.only_when_idle, config.render_hours, config.min_free_gb,
+            (config.output_base,), self.runner.gpu_problem, self.runner.sammie_problem, logger,
+        )
+
+    def _wait_until_available(self) -> None:
+        """Wait for the hours, for nobody to use the computer and, with watch, for it to be repaired."""
+        problem = self.availability.wait(self.stop_event, self.state.set_waiting, self.watch)
+        self._check_interrupted(tr("the queue"))
+        if problem is not None:
+            raise MachineProblem(problem)
 
     def _check_interrupted(self, activity: str) -> None:
         if self.stop_event.is_set():
@@ -2449,8 +2545,10 @@ class BatchQueue:
         for project, project_hash, signature in pending:
             total_attempts = self.config.job_retries + 1
             outcome = "failed"
-            for attempt_index in range(total_attempts):
+            attempt_index = machine_failures = 0
+            while attempt_index < total_attempts:
                 self._check_interrupted(tr("the queue"))
+                self._wait_until_available()
                 try:
                     if _file_signature(project.path) != signature:
                         error = tr("The input changed during processing: {path}", path=project.path)
@@ -2475,8 +2573,15 @@ class BatchQueue:
                     )
                     if isinstance(exc, (InputChanged, GpuBusy)):
                         break
-                    if attempt_index + 1 < total_attempts:
-                        self.stop_event.wait(min(2 ** attempt_index, 30))
+                    if self.availability.look(self._job(project, self.staging_base / f"check-{uuid.uuid4().hex}")):
+                        machine_failures += 1
+                        if machine_failures < MAX_MACHINE_FAILURES:
+                            # The clip is not to blame, so it is still to render and this attempt does not count
+                            self.state.update(project, status="pending", error=None)
+                            continue
+                    attempt_index += 1
+                    if attempt_index < total_attempts:
+                        self.stop_event.wait(min(2 ** (attempt_index - 1), 30))
             outcomes[project.identifier] = outcome
 
     def _known_hash(self, project: Project, signature: tuple[int, int] | None) -> str | None:
@@ -2587,6 +2692,7 @@ def queue_status(config: QueueConfig) -> dict[str, object]:
         "pid": pid,
         "state": "interrupted" if state == "running" and pid is None else state,
         "message": queue.get("terminal_message"),
+        "waiting": queue.get("waiting") if pid is not None else None,
         "clips": clips,
     }
 

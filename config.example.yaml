@@ -57,5 +57,11 @@ exclude:
 job_retries: 1
 stall_timeout: 1800  # Seconds without news from Sammie before it is considered stuck
 gpu_wait: 1800       # Seconds to wait for other programs to release the memory of the GPU. 0: do not wait
+
+# When a new clip can start. The one that is being rendered always ends.
+only_when_idle: 0    # Minutes without keyboard or mouse. 0: also while somebody uses the computer. Only X11
+render_hours: null   # For example "20:00-07:00". null: at any time
+min_free_gb: 2       # Free space that has to be left in the disks where it writes
+
 state_file: "queue_state.json"
 log_file: "sammie_queue.log"
