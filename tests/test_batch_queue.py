@@ -326,6 +326,7 @@ class ModesAndManualSelectionTests(unittest.TestCase):
         self.fixture("a.sammie", mode="projects")
         done = self.queue.outputs
         batch = self.batch(watch=True)
+        self.addCleanup(batch.stop_event.set)  # so that a failure here does not leave the thread for ever
         errors = []
         with mock.patch.multiple(queue, WATCH_SECONDS=0.05, WATCH_RETRY_SECONDS=0.05):
             thread = threading.Thread(target=lambda: self.assertRaises(queue.InterruptedRun, batch.run))
@@ -343,7 +344,8 @@ class ModesAndManualSelectionTests(unittest.TestCase):
                 link.unlink()
             (self.queue.projects / "b.sammie").write_bytes(b"b")
             wait_until(lambda: (done / "b" / "report.txt").exists()
-                       and batch.state.data["queue"]["terminal_state"] == "complete")
+                       # "failed" if the link was seen just before it was deleted
+                       and batch.state.data["queue"]["terminal_state"] in ("complete", "failed"))
             batch.stop_event.set()
             thread.join(10)
         self.assertFalse(thread.is_alive())
@@ -705,7 +707,7 @@ class LanguageTests(unittest.TestCase):
 
     def test_every_message_has_a_spanish_version_with_the_same_values(self):
         calls = [
-            node for name in ("main.py", "worker.py", "job_folder.py")
+            node for name in ("main.py", "worker.py", "job_folder.py", "availability.py")
             for node in ast.walk(ast.parse((ROOT / "roto_render_queue" / name).read_text(encoding="utf-8")))
             if isinstance(node, ast.Call) and getattr(node.func, "id", "") in ("tr", "JobFolderError")
             and isinstance(node.args[0], ast.Constant)  # The worker translates the errors of JobFolderError
